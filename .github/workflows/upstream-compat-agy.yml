@@ -119,6 +119,8 @@ jobs:
 
           st = os.stat(out_bin)
           os.chmod(out_bin, st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+          if "\n" in version or "\r" in version:
+              raise SystemExit("Unsafe newline in Antigravity manifest version")
           print(f"latest_version={version}")
           print(f"bin_dir={os.path.dirname(out_bin)}")
           print(f"integrity_note=google-manifest-sha512-verified:{expected_sha512[:24]}")

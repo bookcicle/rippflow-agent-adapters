@@ -406,6 +406,23 @@ pub fn validate_manifest(manifest: &AdapterManifest) -> Result<()> {
         }
     }
 
+    // Validate executable names, aliases, and app_bundles (prevent path traversal in app bundle probing).
+    for bundle_id in &manifest.executables.app_bundles {
+        let trimmed = bundle_id.trim();
+        ensure!(
+            !trimmed.is_empty()
+                && !trimmed.starts_with('.')
+                && !trimmed.contains('/')
+                && !trimmed.contains('\\')
+                && !trimmed.contains("..")
+                && !trimmed.contains('\0')
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ')),
+            "executables.app_bundles entry '{bundle_id}' contains disallowed path or control characters"
+        );
+    }
+
     // Validate executable names & aliases.
     let declared_execs = manifest.executables.all_executable_aliases();
     for exec in &declared_execs {
@@ -457,17 +474,43 @@ pub fn validate_manifest(manifest: &AdapterManifest) -> Result<()> {
         );
     }
 
-    // Validate http_hosts.
+    // Validate http_hosts (forbid loopback, private RFC1918, link-local, IPv6 ULA, and metadata hosts).
     for host in &manifest.capabilities.http_hosts {
         let h = host.trim().to_ascii_lowercase();
+        let host_only = h
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or(&h)
+            .split(':')
+            .next()
+            .unwrap_or(&h);
+        let is_private_172 = host_only
+            .strip_prefix("172.")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|oct| oct.parse::<u8>().ok())
+            .is_some_and(|o| (16..=31).contains(&o));
+        let is_forbidden_host = host_only == "localhost"
+            || host_only.ends_with(".localhost")
+            || host_only.ends_with(".internal")
+            || host_only == "0.0.0.0"
+            || host_only == "::1"
+            || host_only == "::"
+            || host_only.starts_with("127.")
+            || host_only.starts_with("169.254.")
+            || host_only.starts_with("10.")
+            || host_only.starts_with("192.168.")
+            || is_private_172
+            || host_only.starts_with("fe80:")
+            || host_only.starts_with("fc")
+            || host_only.starts_with("fd");
         ensure!(
             !h.is_empty()
                 && !h.contains('/')
+                && !h.contains('\\')
                 && !h.contains('@')
                 && !h.contains(' ')
-                && !h.starts_with("169.254.")
-                && !h.starts_with("10.")
-                && !h.starts_with("192.168."),
+                && !is_forbidden_host,
             "Invalid or forbidden capabilities.http_hosts entry '{host}'"
         );
     }
@@ -525,8 +568,11 @@ fn validate_probe_command_spec(
 pub fn validate_declared_config_path(raw: &str) -> Result<()> {
     let trimmed = raw.trim();
     ensure!(
-        trimmed.starts_with("~/") && !trimmed.contains("..") && !trimmed.contains('\0'),
-        "capabilities.config_files entry '{trimmed}' must start with '~/' and contain no '..'"
+        trimmed.starts_with("~/")
+            && !trimmed.contains('\\')
+            && !trimmed.contains("..")
+            && !trimmed.contains('\0'),
+        "capabilities.config_files entry '{trimmed}' must start with '~/' and contain no '\\' or '..'"
     );
     let lower = trimmed.to_ascii_lowercase();
     let filename = lower.rsplit('/').next().unwrap_or("");
@@ -544,6 +590,12 @@ pub fn validate_declared_config_path(raw: &str) -> Result<()> {
         ".aws/",
         ".gnupg/",
         ".kube/",
+        ".docker/config.json",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        "_history",
         ".env",
     ];
     for bad in forbidden_parts {
@@ -559,11 +611,14 @@ pub fn validate_declared_config_path(raw: &str) -> Result<()> {
 pub fn validate_declared_indicator_path(raw: &str) -> Result<()> {
     let trimmed = raw.trim();
     ensure!(
-        trimmed.starts_with("~/") && !trimmed.contains("..") && !trimmed.contains('\0'),
-        "capabilities.indicator_files entry '{trimmed}' must start with '~/' and contain no '..'"
+        trimmed.starts_with("~/")
+            && !trimmed.contains('\\')
+            && !trimmed.contains("..")
+            && !trimmed.contains('\0'),
+        "capabilities.indicator_files entry '{trimmed}' must start with '~/' and contain no '\\' or '..'"
     );
     let lower = trimmed.to_ascii_lowercase();
-    for bad in [".ssh/", ".aws/", ".gnupg/", "keychain"] {
+    for bad in [".ssh/", ".aws/", ".gnupg/", ".netrc", ".pgpass", "keychain"] {
         ensure!(
             !lower.contains(bad),
             "capabilities.indicator_files entry '{trimmed}' targets forbidden sensitive directory"
@@ -774,6 +829,15 @@ impl TrustRootBundle {
             self.root_version,
             current_root.root_version
         );
+        if self.root_version == current_root.root_version {
+            let cur_pre = canonical_trust_root_preimage(current_root)?;
+            let new_pre = canonical_trust_root_preimage(self)?;
+            ensure!(
+                cur_pre == new_pre,
+                "Trust root with unchanged root_version {} cannot modify keys or policy; increment root_version",
+                self.root_version
+            );
+        }
         if self.expires_at_ms > 0 {
             ensure!(
                 self.expires_at_ms > self.issued_at_ms,
@@ -800,6 +864,9 @@ impl TrustRootBundle {
             else {
                 continue;
             };
+            if key_rec.publisher_tier != PublisherTier::Official {
+                continue;
+            }
             let Ok(pk_bytes) =
                 base64::engine::general_purpose::STANDARD.decode(key_rec.public_key_base64.trim())
             else {

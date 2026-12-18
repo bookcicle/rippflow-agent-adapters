@@ -155,9 +155,13 @@ fn main() -> Result<()> {
             }
             let raw = std::fs::read_to_string(&path)?;
             let mut bundle: TrustRootBundle = serde_json::from_str(&raw)?;
-            let issued = now_ms();
-            bundle.issued_at_ms = issued;
-            bundle.expires_at_ms = issued.saturating_add(ttl_days * 24 * 60 * 60 * 1000);
+            // Preserve timestamps when co-signing an already-signed trust root bundle so
+            // multi-signer threshold signatures sign an identical canonical preimage.
+            if bundle.root_signatures.is_empty() || bundle.issued_at_ms == 0 {
+                let issued = now_ms();
+                bundle.issued_at_ms = issued;
+                bundle.expires_at_ms = issued.saturating_add(ttl_days * 24 * 60 * 60 * 1000);
+            }
             sign_trust_root(&mut bundle, &priv_b64, key_id)?;
             std::fs::write(&path, serde_json::to_string_pretty(&bundle)?)?;
             println!(

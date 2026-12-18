@@ -21,6 +21,14 @@ on:
           - stable
           - beta
           - canary
+      base_index_url:
+        description: "Existing signed channel index.json HTTPS URL to preserve active releases & prior revocations (required for revoke-release / yank-release)"
+        type: string
+        default: "https://images.bookcicle.com/rippflow-agent-adapters/v1/channels/stable/index.json"
+      previous_trust_root_url:
+        description: "Previously deployed signed trusted-keys.json HTTPS URL to verify rotation against (for sign-trust-root; defaults to HEAD~1:registry/trusted-keys.json)"
+        type: string
+        default: ""
       sequence:
         description: "Monotonic registry index sequence number"
         type: string
@@ -48,18 +56,32 @@ jobs:
     environment: adapter-release-signing
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - name: Produce and verify signed revocation or trust-root bundle
         shell: bash
         env:
           SIGNING_KEY_PKCS8_B64: ${{ secrets.ADAPTER_RELEASE_ED25519_PKCS8_B64 }}
           SIGNING_KEY_ID: ${{ secrets.ADAPTER_RELEASE_KEY_ID }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_BASE_INDEX_URL: ${{ inputs.base_index_url }}
+          INPUT_PREV_TRUST_ROOT_URL: ${{ inputs.previous_trust_root_url }}
+          INPUT_SEQUENCE: ${{ inputs.sequence }}
+          INPUT_ADAPTER_ID: ${{ inputs.adapter_id }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REASON: ${{ inputs.reason }}
         run: |
           set -euo pipefail
           if [ -z "${SIGNING_KEY_PKCS8_B64:-}" ] || [ -z "${SIGNING_KEY_ID:-}" ]; then
             echo "FATAL: Protected signing secrets are required for revocation/key rotation." >&2
             exit 1
           fi
+          case "$INPUT_CHANNEL" in
+            stable|beta|canary) ;;
+            *) echo "FATAL: Invalid channel '$INPUT_CHANNEL'" >&2; exit 1 ;;
+          esac
           OUT_DIR="$RUNNER_TEMP/security-bundle"
           mkdir -p "$OUT_DIR"
           KEY_FILE="$RUNNER_TEMP/signing.pkcs8"
@@ -67,29 +89,61 @@ jobs:
           printf '%s' "$SIGNING_KEY_PKCS8_B64" > "$KEY_FILE"
           trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
 
-          ACTION="${{ inputs.action }}"
-          if [ "$ACTION" = "sign-trust-root" ]; then
+          if [ "$INPUT_ACTION" = "sign-trust-root" ]; then
             cp registry/trusted-keys.json "$OUT_DIR/trusted-keys.json"
             cargo run -p rippflow-adapter-registry --target-dir target -- \
               sign-trust-root "$OUT_DIR/trusted-keys.json" "$KEY_FILE" "$SIGNING_KEY_ID"
+            PREV_ROOT="$RUNNER_TEMP/prev-trusted-keys.json"
+            if [ -n "$INPUT_PREV_TRUST_ROOT_URL" ]; then
+              if [[ "$INPUT_PREV_TRUST_ROOT_URL" != https://* ]]; then
+                echo "FATAL: previous_trust_root_url must be https://" >&2; exit 1
+              fi
+              curl -fsSL --proto '=https' --tlsv1.2 --max-time 20 -o "$PREV_ROOT" "$INPUT_PREV_TRUST_ROOT_URL"
+            elif git show HEAD~1:registry/trusted-keys.json > "$PREV_ROOT" 2>/dev/null; then
+              echo "Verifying trust root rotation against HEAD~1:registry/trusted-keys.json"
+            else
+              cp registry/trusted-keys.json "$PREV_ROOT"
+            fi
             cargo run -p rippflow-adapter-registry --target-dir target -- \
-              verify-trust-root "$OUT_DIR/trusted-keys.json" registry/trusted-keys.json
-          elif [ "$ACTION" = "revoke-release" ]; then
+              verify-trust-root "$OUT_DIR/trusted-keys.json" "$PREV_ROOT"
+          elif [ "$INPUT_ACTION" = "revoke-release" ] || [ "$INPUT_ACTION" = "yank-release" ]; then
+            if ! [[ "$INPUT_SEQUENCE" =~ ^[0-9]+$ ]] || [ "$INPUT_SEQUENCE" -eq 0 ]; then
+              echo "FATAL: sequence must be a positive integer" >&2; exit 1
+            fi
+            if [ -z "$INPUT_ADAPTER_ID" ] || [ -z "$INPUT_VERSION" ]; then
+              echo "FATAL: adapter_id and version are required for $INPUT_ACTION" >&2; exit 1
+            fi
+            if [[ "$INPUT_ADAPTER_ID" == *"|"* ]] || [[ "$INPUT_VERSION" == *"|"* ]] || [[ "$INPUT_REASON" == *"|"* ]]; then
+              echo "FATAL: adapter_id, version, and reason must not contain '|'" >&2; exit 1
+            fi
+            if [[ "$INPUT_BASE_INDEX_URL" != https://* ]]; then
+              echo "FATAL: base_index_url must be https:// to preserve sibling releases and revocations" >&2; exit 1
+            fi
+            BASE_INDEX_FILE="$RUNNER_TEMP/base-index.json"
+            curl -fsSL --proto '=https' --tlsv1.2 --max-time 20 -o "$BASE_INDEX_FILE" "$INPUT_BASE_INDEX_URL"
             cargo run -p rippflow-adapter-registry --target-dir target -- \
-              build-index "$OUT_DIR/index.json" "${{ inputs.sequence }}" "$KEY_FILE" "$SIGNING_KEY_ID" \
-              --channel "${{ inputs.channel }}" \
-              --ttl-days 30 \
-              --revoke-release "${{ inputs.adapter_id }}|${{ inputs.version }}|${{ inputs.reason }}"
+              verify-index "$BASE_INDEX_FILE" registry/trusted-keys.json --channel "$INPUT_CHANNEL"
+
+            if [ "$INPUT_ACTION" = "revoke-release" ]; then
+              cargo run -p rippflow-adapter-registry --target-dir target -- \
+                build-index "$OUT_DIR/index.json" "$INPUT_SEQUENCE" "$KEY_FILE" "$SIGNING_KEY_ID" \
+                --channel "$INPUT_CHANNEL" \
+                --ttl-days 30 \
+                --base-index "$BASE_INDEX_FILE" \
+                --revoke-release "${INPUT_ADAPTER_ID}|${INPUT_VERSION}|${INPUT_REASON}"
+            else
+              cargo run -p rippflow-adapter-registry --target-dir target -- \
+                build-index "$OUT_DIR/index.json" "$INPUT_SEQUENCE" "$KEY_FILE" "$SIGNING_KEY_ID" \
+                --channel "$INPUT_CHANNEL" \
+                --ttl-days 30 \
+                --base-index "$BASE_INDEX_FILE" \
+                --yank "${INPUT_ADAPTER_ID}|${INPUT_VERSION}"
+            fi
             cargo run -p rippflow-adapter-registry --target-dir target -- \
-              verify-index "$OUT_DIR/index.json" registry/trusted-keys.json --channel "${{ inputs.channel }}"
-          elif [ "$ACTION" = "yank-release" ]; then
-            cargo run -p rippflow-adapter-registry --target-dir target -- \
-              build-index "$OUT_DIR/index.json" "${{ inputs.sequence }}" "$KEY_FILE" "$SIGNING_KEY_ID" \
-              --channel "${{ inputs.channel }}" \
-              --ttl-days 30 \
-              --yank "${{ inputs.adapter_id }}|${{ inputs.version }}"
-            cargo run -p rippflow-adapter-registry --target-dir target -- \
-              verify-index "$OUT_DIR/index.json" registry/trusted-keys.json --channel "${{ inputs.channel }}"
+              verify-index "$OUT_DIR/index.json" registry/trusted-keys.json --channel "$INPUT_CHANNEL"
+          else
+            echo "FATAL: Unknown action '$INPUT_ACTION'" >&2
+            exit 1
           fi
       - name: Upload signed security bundle
         uses: actions/upload-artifact@v4

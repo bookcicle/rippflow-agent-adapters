@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::component::{Linker, ResourceTable};
 use wasmtime::{Store, StoreLimits, StoreLimitsBuilder};
@@ -104,7 +105,7 @@ pub struct RealBinaryProbeReport {
 struct LiveJsonRpcChild {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    rx: mpsc::Receiver<String>,
 }
 
 struct RealBinaryStoreState {
@@ -141,13 +142,43 @@ impl WasiView for RealBinaryStoreState {
 
 fn scrub(input: &str) -> String {
     let mut out = input.to_string();
-    for pat in ["sk-", "Bearer ", "ghp_", "gho_", "AIza", "AKIA"] {
-        if out.contains(pat) {
-            out = out.replace(pat, "[REDACTED_SECRET]");
+    // Redact full secret token bodies (not merely prefixes) to prevent leaking credentials in CI artifacts.
+    for prefix in [
+        "sk-ant-",
+        "sk-proj-",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "github_pat_",
+        "AIza",
+        "AKIA",
+        "ASIA",
+        "Bearer ",
+    ] {
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find(prefix) {
+            rebuilt.push_str(&rest[..pos]);
+            let after_prefix = &rest[pos + prefix.len()..];
+            let token_len = after_prefix
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
+                .unwrap_or(after_prefix.len());
+            if prefix == "Bearer " {
+                rebuilt.push_str("Bearer [REDACTED_SECRET]");
+            } else {
+                rebuilt.push_str("[REDACTED_SECRET]");
+            }
+            rest = &after_prefix[token_len..];
         }
+        rebuilt.push_str(rest);
+        out = rebuilt;
     }
     if out.len() > 2048 {
-        out.truncate(2048);
+        let cut = out.floor_char_boundary(2048);
+        out.truncate(cut);
         out.push_str("...[scrubbed]");
     }
     out
@@ -383,6 +414,18 @@ impl crate::rippflow::agent_adapter::host::Host for RealBinaryStoreState {
         &mut self,
         req: wit::ProbeCommandRequest,
     ) -> Result<wit::ProbeCommandResponse, wit::HostError> {
+        const MAX_PROBE_STDIN_BYTES: usize = 64 * 1024;
+        if req
+            .stdin_payload
+            .as_ref()
+            .is_some_and(|s| s.len() > MAX_PROBE_STDIN_BYTES)
+        {
+            return Err(wit::HostError {
+                kind: wit::HostErrorKind::ResourceExceeded,
+                code: "probe_stdin_too_large".to_string(),
+                message: "Probe stdin payload exceeds 64 KiB cap".to_string(),
+            });
+        }
         let alias = req.executable_alias.trim().to_ascii_lowercase();
         let allowed = self
             .manifest
@@ -392,8 +435,8 @@ impl crate::rippflow::agent_adapter::host::Host for RealBinaryStoreState {
             .any(|spec| {
                 !spec.is_empty()
                     && spec[0].eq_ignore_ascii_case(&alias)
-                    && req.args.len() >= spec.len() - 1
-                    && spec[1..].iter().zip(req.args.iter()).all(|(a, b)| a == b)
+                    && spec.len() - 1 == req.args.len()
+                    && spec[1..] == req.args[..]
             });
         if !allowed {
             return Err(denied(
@@ -485,16 +528,21 @@ impl crate::rippflow::agent_adapter::host::Host for RealBinaryStoreState {
             code: "missing_stdout".to_string(),
             message: "JSON-RPC child stdout unavailable".to_string(),
         })?;
+        let (tx, rx) = mpsc::channel::<String>();
+        let _ = std::thread::Builder::new()
+            .name("real-binary-jsonrpc-reader".to_string())
+            .spawn(move || {
+                let reader = BufReader::new(stdout.take(2 * 1024 * 1024));
+                for line in reader.lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
         self.next_jsonrpc_id += 1;
         let id = self.next_jsonrpc_id;
-        self.open_jsonrpc.insert(
-            id,
-            LiveJsonRpcChild {
-                child,
-                stdin,
-                stdout: BufReader::new(stdout),
-            },
-        );
+        self.open_jsonrpc
+            .insert(id, LiveJsonRpcChild { child, stdin, rx });
         Ok(id)
     }
 
@@ -523,7 +571,7 @@ impl crate::rippflow::agent_adapter::host::Host for RealBinaryStoreState {
     fn jsonrpc_session_recv(
         &mut self,
         session_id: u64,
-        _timeout_ms: u32,
+        timeout_ms: u32,
     ) -> Result<Option<String>, wit::HostError> {
         let proc = self
             .open_jsonrpc
@@ -533,14 +581,14 @@ impl crate::rippflow::agent_adapter::host::Host for RealBinaryStoreState {
                 code: "invalid_session".to_string(),
                 message: "Unknown JSON-RPC session".to_string(),
             })?;
-        let mut line = String::new();
-        match proc.stdout.read_line(&mut line) {
-            Ok(0) => Ok(None),
-            Ok(_) => Ok(Some(line.trim_end().to_string())),
-            Err(e) => Err(wit::HostError {
-                kind: wit::HostErrorKind::IoError,
-                code: "jsonrpc_read_failed".to_string(),
-                message: scrub(&e.to_string()),
+        let wait = Duration::from_millis(u64::from(timeout_ms.clamp(100, 15_000)));
+        match proc.rx.recv_timeout(wait) {
+            Ok(line) => Ok(Some(line.trim_end().to_string())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(wit::HostError {
+                kind: wit::HostErrorKind::Timeout,
+                code: "jsonrpc_recv_timeout".to_string(),
+                message: format!("JSON-RPC probe timed out after {}ms", wait.as_millis()),
             }),
         }
     }

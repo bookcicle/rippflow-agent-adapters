@@ -180,6 +180,18 @@ impl rippflow::agent_adapter::host::Host for ConformanceStoreState {
         &mut self,
         req: wit::ProbeCommandRequest,
     ) -> Result<wit::ProbeCommandResponse, wit::HostError> {
+        const MAX_PROBE_STDIN_BYTES: usize = 64 * 1024;
+        if req
+            .stdin_payload
+            .as_ref()
+            .is_some_and(|s| s.len() > MAX_PROBE_STDIN_BYTES)
+        {
+            return Err(wit::HostError {
+                kind: wit::HostErrorKind::ResourceExceeded,
+                code: "probe_stdin_too_large".to_string(),
+                message: "Probe stdin payload exceeds 64 KiB cap".to_string(),
+            });
+        }
         let alias = req.executable_alias.trim().to_ascii_lowercase();
         let allowed = self
             .manifest
@@ -189,8 +201,8 @@ impl rippflow::agent_adapter::host::Host for ConformanceStoreState {
             .any(|spec| {
                 !spec.is_empty()
                     && spec[0].eq_ignore_ascii_case(&alias)
-                    && req.args.len() >= spec.len() - 1
-                    && spec[1..].iter().zip(req.args.iter()).all(|(a, b)| a == b)
+                    && spec.len() - 1 == req.args.len()
+                    && spec[1..] == req.args[..]
             });
         if !allowed {
             return Err(host_denied(
@@ -443,6 +455,14 @@ impl ConformanceAdapter {
         #[cfg(target_os = "macos")]
         cfg.macos_use_mach_ports(false);
         let engine = Engine::new(&cfg).map_err(|e| anyhow!("initialize Wasmtime engine: {e}"))?;
+        // Spawn lightweight epoch ticker matching host runtime so epoch deadlines actually fire.
+        let ticker_engine = engine.clone();
+        let _ = std::thread::Builder::new()
+            .name("conformance-wasm-epoch".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                ticker_engine.increment_epoch();
+            });
         let component = Component::from_binary(&engine, wasm_bytes)
             .map_err(|e| anyhow!("compile WASI 0.2 adapter component: {e}"))?;
 

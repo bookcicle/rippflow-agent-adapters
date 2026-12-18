@@ -34,40 +34,49 @@ jobs:
       - name: Query authoritative npm registry for @openai/codex
         id: discover
         shell: bash
+        env:
+          INPUT_UPSTREAM_VERSION: ${{ inputs.upstream_version }}
         run: |
           set -euo pipefail
-          REQ_VER="${{ inputs.upstream_version || 'latest' }}"
+          REQ_VER="${INPUT_UPSTREAM_VERSION:-latest}"
           python3 - "$REQ_VER" <<'PY' >> "$GITHUB_OUTPUT"
-          import json, sys, urllib.request
+          import json, re, sys, urllib.request
+
+          def safe_out(name: str, val: str) -> None:
+              if "\n" in val or "\r" in val:
+                  raise SystemExit(f"Unsafe newline in output {name}")
+              print(f"{name}={val}")
 
           req_ver = sys.argv[1].strip() or "latest"
+          if not re.match(r"^[A-Za-z0-9._+-]{1,64}$", req_ver):
+              raise SystemExit(f"Invalid upstream_version format: {req_ver!r}")
           with urllib.request.urlopen("https://registry.npmjs.org/@openai/codex", timeout=20) as resp:
               meta = json.load(resp)
 
           dist_tags = meta.get("dist-tags", {})
-          latest = dist_tags.get("latest", "")
+          latest = str(dist_tags.get("latest", "")).strip()
           prerelease = ""
           for tag in ("alpha", "beta", "next", "rc"):
               if tag in dist_tags and dist_tags[tag] != latest:
                   prerelease = f"{tag}:{dist_tags[tag]}"
                   break
 
-          resolved = dist_tags.get(req_ver, req_ver)
+          resolved = str(dist_tags.get(req_ver, req_ver)).strip()
           ver_obj = meta.get("versions", {}).get(resolved)
           if not ver_obj:
               raise SystemExit(f"Upstream @openai/codex version '{resolved}' not found in npm registry")
 
           dist = ver_obj.get("dist", {})
-          tarball = dist.get("tarball", "")
-          integrity = dist.get("integrity", "")
+          tarball = str(dist.get("tarball", "")).strip()
+          integrity = str(dist.get("integrity", "")).strip()
           if not tarball.startswith("https://registry.npmjs.org/") or not integrity.startswith("sha512-"):
               raise SystemExit(f"Invalid tarball or missing sha512 SRI integrity: {tarball} / {integrity}")
 
-          print(f"latest_version={latest}")
-          print(f"prerelease_version={prerelease}")
-          print(f"target_version={resolved}")
-          print(f"tarball_url={tarball}")
-          print(f"tarball_integrity={integrity}")
+          safe_out("latest_version", latest)
+          safe_out("prerelease_version", prerelease)
+          safe_out("target_version", resolved)
+          safe_out("tarball_url", tarball)
+          safe_out("tarball_integrity", integrity)
           PY
 
   recorded-and-synthetic:
@@ -119,26 +128,72 @@ jobs:
           rm -rf "$STAGE_DIR" "$PREFIX_DIR"
           mkdir -p "$STAGE_DIR" "$PREFIX_DIR"
 
-          TARBALL_FILE="$STAGE_DIR/codex.tgz"
-          curl -fsSL --retry 3 -o "$TARBALL_FILE" "$TARBALL_URL"
+          # Verify SHA-512 SRI of @openai/codex AND its platform-specific native optionalDependency
+          # tarball, then install strictly offline from verified local tarballs with --ignore-scripts
+          # (zero TOCTOU network re-fetch and zero npm lifecycle script execution).
+          python3 - "$TARGET_VERSION" "$TARBALL_URL" "$TARBALL_INTEGRITY" "$STAGE_DIR" "$PREFIX_DIR" <<'PY' >> "$GITHUB_OUTPUT"
+          import base64, hashlib, json, os, platform, shutil, subprocess, sys, tarfile, urllib.parse, urllib.request
 
-          # Verify SHA-512 SRI integrity against npm registry metadata before installing.
-          ACTUAL_SRI=$(node -e "const fs=require('fs'),c=require('crypto'); console.log('sha512-'+c.createHash('sha512').update(fs.readFileSync(process.argv[1])).digest('base64'));" "$TARBALL_FILE")
-          if [ "$ACTUAL_SRI" != "$TARBALL_INTEGRITY" ]; then
-            echo "FATAL: SHA-512 SRI mismatch! expected=$TARBALL_INTEGRITY actual=$ACTUAL_SRI" >&2
-            exit 3
-          fi
-          echo "Verified npm tarball SRI: $ACTUAL_SRI"
+          target_ver, main_url, main_sri, stage_dir, prefix_dir = sys.argv[1:6]
 
-          # Install exact verified version into an isolated disposable prefix (never global).
-          npm install --no-audit --no-fund --prefix "$PREFIX_DIR" "@openai/codex@${TARGET_VERSION}"
-          BIN_DIR="$PREFIX_DIR/node_modules/.bin"
-          if [ ! -d "$BIN_DIR" ]; then
-            echo "FATAL: Expected binary directory missing at $BIN_DIR" >&2
-            exit 3
-          fi
-          echo "bin_dir=$BIN_DIR" >> "$GITHUB_OUTPUT"
-          echo "integrity_note=npm-sha512-sri-verified:${TARBALL_INTEGRITY}" >> "$GITHUB_OUTPUT"
+          def download_and_verify_sri(url: str, expected_sri: str, dest: str) -> str:
+              if not url.startswith("https://registry.npmjs.org/") or not expected_sri.startswith("sha512-"):
+                  raise SystemExit(f"Untrusted tarball URL or missing sha512 SRI: {url} / {expected_sri}")
+              with urllib.request.urlopen(url, timeout=60) as resp, open(dest, "wb") as out:
+                  shutil.copyfileobj(resp, out)
+              h = hashlib.sha512()
+              with open(dest, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              actual = "sha512-" + base64.b64encode(h.digest()).decode("ascii")
+              if actual != expected_sri:
+                  raise SystemExit(f"FATAL: SHA-512 SRI mismatch for {url}: expected={expected_sri} actual={actual}")
+              return actual
+
+          main_tgz = os.path.join(stage_dir, "codex-main.tgz")
+          download_and_verify_sri(main_url, main_sri, main_tgz)
+          verified_tarballs = [main_tgz]
+
+          # Inspect package.json inside verified main tarball for platform optionalDependencies
+          with tarfile.open(main_tgz, "r:gz") as tf:
+              pkg_member = next((m for m in tf.getmembers() if m.name == "package/package.json"), None)
+              if pkg_member is None:
+                  raise SystemExit("Verified @openai/codex tarball missing package/package.json")
+              pkg_json = json.loads(tf.extractfile(pkg_member).read().decode("utf-8"))
+
+          sys_os = platform.system().lower()
+          sys_arch = platform.machine().lower()
+          os_tag = "darwin" if sys_os == "darwin" else ("win32" if sys_os.startswith("win") else "linux")
+          arch_tag = "arm64" if sys_arch in ("arm64", "aarch64") else "x64"
+
+          opt_deps = pkg_json.get("optionalDependencies", {}) or {}
+          sri_notes = [f"main={main_sri[:28]}"]
+          for dep_name, dep_ver in opt_deps.items():
+              if os_tag in dep_name and arch_tag in dep_name and ("musl" not in dep_name):
+                  enc_name = urllib.parse.quote(dep_name, safe="")
+                  meta_url = f"https://registry.npmjs.org/{enc_name}/{urllib.parse.quote(str(dep_ver), safe='')}"
+                  with urllib.request.urlopen(meta_url, timeout=30) as resp:
+                      dep_meta = json.load(resp)
+                  dep_dist = dep_meta.get("dist", {})
+                  dep_url = str(dep_dist.get("tarball", "")).strip()
+                  dep_sri = str(dep_dist.get("integrity", "")).strip()
+                  dep_tgz = os.path.join(stage_dir, f"dep-{len(verified_tarballs)}.tgz")
+                  download_and_verify_sri(dep_url, dep_sri, dep_tgz)
+                  verified_tarballs.append(dep_tgz)
+                  sri_notes.append(f"{dep_name}={dep_sri[:28]}")
+
+          # Install strictly from local verified tarballs offline with --ignore-scripts
+          npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
+          subprocess.run(
+              [npm_cmd, "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=optional", "--prefix", prefix_dir, *verified_tarballs],
+              check=True,
+          )
+          bin_dir = os.path.join(prefix_dir, "node_modules", ".bin")
+          if not os.path.isdir(bin_dir):
+              raise SystemExit(f"FATAL: Expected binary directory missing at {bin_dir}")
+          print(f"bin_dir={bin_dir}")
+          print(f"integrity_note=npm-offline-sha512-sri-verified:{';'.join(sri_notes)}")
+          PY
 
       - name: Build official.codex WASI 0.2 component
         run: cargo build --target wasm32-wasip2 --release --target-dir target -p rippflow-adapter-codex
@@ -148,9 +203,11 @@ jobs:
         shell: bash
         env:
           BIN_DIR: ${{ steps.install_upstream.outputs.bin_dir }}
+          TARGET_VER: ${{ needs.discover-upstream-release.outputs.target_version }}
           LATEST_VER: ${{ needs.discover-upstream-release.outputs.latest_version }}
           PRERELEASE_VER: ${{ needs.discover-upstream-release.outputs.prerelease_version }}
           INTEGRITY_NOTE: ${{ steps.install_upstream.outputs.integrity_note }}
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set +e
           EXTRA_ARGS=()
@@ -164,14 +221,14 @@ jobs:
             --binary-dir "$BIN_DIR" \
             --latest-upstream "$LATEST_VER" \
             --artifact-integrity "$INTEGRITY_NOTE" \
-            --report-out "codex-real-binary-report-${{ matrix.os }}.json" \
+            --report-out "codex-real-binary-report-${MATRIX_OS}.json" \
             "${EXTRA_ARGS[@]}"
           RC=$?
           set -e
           echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
           {
-            echo "### OpenAI Codex Real-Binary Probe (${{ matrix.os }})"
-            echo "- Target upstream release: \`${{ needs.discover-upstream-release.outputs.target_version }}\`"
+            echo "### OpenAI Codex Real-Binary Probe (${MATRIX_OS})"
+            echo "- Target upstream release: \`${TARGET_VER}\`"
             echo "- Latest stable upstream: \`$LATEST_VER\`"
             echo "- Integrity verification: \`$INTEGRITY_NOTE\`"
             echo "- Probe exit code: \`$RC\` (0=compatible, 2=upstream_drift_detected, 3=infrastructure_error)"

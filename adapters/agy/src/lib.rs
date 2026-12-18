@@ -911,31 +911,57 @@ impl AgentAdapter for AntigravityWasmAdapter {
             .map(ToString::to_string);
 
         let mut saw_ok_doc = false;
-        let mut saw_failed_doc = false;
+        let mut saw_explicit_failed_doc = false;
+        let mut saw_unknown_status_doc = false;
+        let mut unknown_status_value: Option<String> = None;
         let mut first_structured_error: Option<String> = None;
         for doc in &doc_scan.documents {
             let st = doc.get("status").and_then(Value::as_str).map(str::trim);
             let doc_ok = st.is_some_and(is_agy_ok_status);
+            let doc_explicit_fail_status = st.is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "error"
+                        | "failed"
+                        | "failure"
+                        | "cancelled"
+                        | "canceled"
+                        | "timeout"
+                        | "timed_out"
+                        | "denied"
+                        | "rejected"
+                        | "aborted"
+                )
+            });
             let doc_is_err_flag = doc
                 .get("is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let doc_err = extract_agy_structured_error(doc);
-            let doc_failed = (st.is_some() && !doc_ok) || doc_is_err_flag || doc_err.is_some();
-            if doc_ok && !doc_failed {
+            let doc_explicit_failed =
+                doc_explicit_fail_status || doc_is_err_flag || doc_err.is_some();
+            if doc_ok && !doc_explicit_failed {
                 saw_ok_doc = true;
             }
-            if doc_failed {
-                saw_failed_doc = true;
+            if doc_explicit_failed {
+                saw_explicit_failed_doc = true;
                 if first_structured_error.is_none() {
                     first_structured_error = doc_err.or_else(|| {
                         st.filter(|s| !is_agy_ok_status(s))
                             .map(|s| format!("Antigravity reported terminal status '{s}'"))
                     });
                 }
+            } else if let Some(s) = st.filter(|s| !is_agy_ok_status(s)) {
+                // Unknown or non-terminal status (e.g. "in_progress", "partial", or renamed upstream status)
+                // on exit 0 must yield IndeterminateUnverified rather than VerifiedFailure or VerifiedSuccess.
+                saw_unknown_status_doc = true;
+                if unknown_status_value.is_none() {
+                    unknown_status_value = Some(s.to_string());
+                }
             }
         }
-        let contradictory_multi_doc = doc_scan.documents.len() > 1 && saw_ok_doc && saw_failed_doc;
+        let contradictory_multi_doc =
+            doc_scan.documents.len() > 1 && saw_ok_doc && saw_explicit_failed_doc;
 
         let usage = Some(TokenUsage {
             input_tokens: parsed
@@ -1073,8 +1099,8 @@ impl AgentAdapter for AntigravityWasmAdapter {
             };
         }
 
-        // 4. Non-zero exit or explicit structured error / failed status -> VerifiedFailure.
-        if raw.exit_code != Some(0) || saw_failed_doc || first_structured_error.is_some() {
+        // 4. Non-zero exit or explicit structured error / explicit failed status -> VerifiedFailure.
+        if raw.exit_code != Some(0) || saw_explicit_failed_doc || first_structured_error.is_some() {
             let err_detail = first_structured_error
                 .clone()
                 .or_else(|| {
@@ -1127,6 +1153,31 @@ impl AgentAdapter for AntigravityWasmAdapter {
                 } else {
                     None
                 },
+                side_effects_possible: true,
+            };
+        }
+
+        if saw_unknown_status_doc {
+            let st_label = unknown_status_value.as_deref().unwrap_or("unknown");
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: CompatibilityState::Incompatible,
+                summary: format!(
+                    "Antigravity CLI exited 0 with unrecognized/non-terminal status '{st_label}'; outcome is indeterminate."
+                ),
+                confirmed_model,
+                session_id,
+                output_json: parsed.map(|v| v.to_string()),
+                usage,
+                error_code: Some("unknown_completion_status".to_string()),
+                error_message: Some(format!(
+                    "Unrecognized or non-terminal Antigravity status '{st_label}' on exit 0."
+                )),
+                diagnostics: vec![format!("status={st_label}")],
+                recovery_guidance: Some(
+                    "Do not auto-retry side-effecting work. Inspect workspace state and update the Antigravity adapter if upstream status values changed."
+                        .to_string(),
+                ),
                 side_effects_possible: true,
             };
         }

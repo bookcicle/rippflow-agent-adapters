@@ -718,7 +718,10 @@ fn analyze_codex_ndjson_stream(clean_out: &str) -> CodexStreamAnalysis {
                             .pointer("/item/status")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if item_ty == "error" || item_status.eq_ignore_ascii_case("failed") {
+                        if item_ty == "error"
+                            || (item_status.eq_ignore_ascii_case("failed")
+                                && !is_codex_tool_item_type(item_ty))
+                        {
                             analysis.saw_failure = true;
                             if analysis.first_error.is_none() {
                                 analysis.first_error = Some(extract_event_error_message(&v));
@@ -1556,17 +1559,25 @@ impl AgentAdapter for CodexWasmAdapter {
             args.push("--model".to_string());
             args.push(m.clone());
         }
-        if let Some(ref effort) = req
+        if let Some(effort) = req
             .reasoning_effort
             .as_deref()
-            .map(str::trim)
+            .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
         {
+            if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh") {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::InvalidRequest,
+                    "invalid_reasoning_effort",
+                    "Codex reasoning_effort must be one of: low, medium, high, xhigh.",
+                ));
+            }
             args.push("-c".to_string());
             args.push(format!("model_reasoning_effort=\"{effort}\""));
         }
         args.push("-C".to_string());
         args.push(req.sandbox_cwd.clone());
+        args.push("--".to_string());
         args.push(prompt);
 
         host.emit_diagnostic(
@@ -1656,6 +1667,7 @@ impl AgentAdapter for CodexWasmAdapter {
             args.push("--model".to_string());
             args.push(m.clone());
         }
+        args.push("--".to_string());
         args.push(req.session_id.clone());
         if let Some(p) = req.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
             args.push(p.to_string());

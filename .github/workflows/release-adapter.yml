@@ -29,6 +29,11 @@ on:
         type: string
         required: true
         default: "https://images.bookcicle.com/rippflow-agent-adapters/v1"
+      base_index_url:
+        description: "Existing signed channel index.json HTTPS URL to preserve sibling releases and revocations (or 'bootstrap' for initial channel creation)"
+        type: string
+        required: true
+        default: "https://images.bookcicle.com/rippflow-agent-adapters/v1/channels/stable/index.json"
       sequence:
         description: "Monotonic registry index sequence number for this channel"
         type: string
@@ -52,30 +57,55 @@ jobs:
 
       - name: Build portable WASI 0.2 adapter component
         shell: bash
+        env:
+          INPUT_ADAPTER: ${{ inputs.adapter }}
         run: |
           set -euo pipefail
-          ADAPTER="${{ inputs.adapter }}"
-          cargo test -p "rippflow-adapter-${ADAPTER}"
-          cargo build --target wasm32-wasip2 --release --target-dir target -p "rippflow-adapter-${ADAPTER}"
-          WASM="target/wasm32-wasip2/release/rippflow_adapter_${ADAPTER}.wasm"
-          cargo run -p rippflow-adapter-conformance --target-dir target -- "adapters/${ADAPTER}/adapter.toml" "$WASM"
+          case "$INPUT_ADAPTER" in
+            agy|codex) ;;
+            *) echo "FATAL: Invalid adapter '$INPUT_ADAPTER'" >&2; exit 1 ;;
+          esac
+          cargo test -p "rippflow-adapter-${INPUT_ADAPTER}"
+          cargo build --target wasm32-wasip2 --release --target-dir target -p "rippflow-adapter-${INPUT_ADAPTER}"
+          WASM="target/wasm32-wasip2/release/rippflow_adapter_${INPUT_ADAPTER}.wasm"
+          cargo run -p rippflow-adapter-conformance --target-dir target -- "adapters/${INPUT_ADAPTER}/adapter.toml" "$WASM"
 
       - name: Sign adapter manifest and build channel index (protected signing key)
         shell: bash
         env:
           SIGNING_KEY_PKCS8_B64: ${{ secrets.ADAPTER_RELEASE_ED25519_PKCS8_B64 }}
           SIGNING_KEY_ID: ${{ secrets.ADAPTER_RELEASE_KEY_ID }}
+          INPUT_ADAPTER: ${{ inputs.adapter }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_BASE_URL: ${{ inputs.registry_base_url }}
+          INPUT_BASE_INDEX_URL: ${{ inputs.base_index_url }}
+          INPUT_SEQUENCE: ${{ inputs.sequence }}
+          SOURCE_SHA: ${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           if [ -z "${SIGNING_KEY_PKCS8_B64:-}" ] || [ -z "${SIGNING_KEY_ID:-}" ]; then
             echo "FATAL: Protected environment secrets ADAPTER_RELEASE_ED25519_PKCS8_B64 and ADAPTER_RELEASE_KEY_ID must be configured." >&2
             exit 1
           fi
-          ADAPTER="${{ inputs.adapter }}"
-          CHANNEL="${{ inputs.channel }}"
-          BASE_URL="${{ inputs.registry_base_url }}"
-          SEQ="${{ inputs.sequence }}"
-          WASM="target/wasm32-wasip2/release/rippflow_adapter_${ADAPTER}.wasm"
+          case "$INPUT_ADAPTER" in
+            agy|codex) ;;
+            *) echo "FATAL: Invalid adapter '$INPUT_ADAPTER'" >&2; exit 1 ;;
+          esac
+          case "$INPUT_CHANNEL" in
+            stable|beta|canary) ;;
+            *) echo "FATAL: Invalid channel '$INPUT_CHANNEL'" >&2; exit 1 ;;
+          esac
+          if ! [[ "$INPUT_SEQUENCE" =~ ^[0-9]+$ ]] || [ "$INPUT_SEQUENCE" -eq 0 ]; then
+            echo "FATAL: sequence must be a positive integer" >&2
+            exit 1
+          fi
+          if [[ "$INPUT_BASE_URL" != https://* ]] || [[ "$INPUT_BASE_URL" == *$'\n'* ]]; then
+            echo "FATAL: registry_base_url must be a single-line https:// URL" >&2
+            exit 1
+          fi
+          WASM="target/wasm32-wasip2/release/rippflow_adapter_${INPUT_ADAPTER}.wasm"
           OUT_DIR="$RUNNER_TEMP/release-bundle"
           mkdir -p "$OUT_DIR"
 
@@ -84,28 +114,47 @@ jobs:
           printf '%s' "$SIGNING_KEY_PKCS8_B64" > "$KEY_FILE"
           trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
 
-          cp "adapters/${ADAPTER}/adapter.toml" "$OUT_DIR/adapter.toml"
+          cp "adapters/${INPUT_ADAPTER}/adapter.toml" "$OUT_DIR/adapter.toml"
           cp "$WASM" "$OUT_DIR/adapter.wasm"
 
           cargo run -p rippflow-adapter-registry --target-dir target -- \
             sign-manifest "$OUT_DIR/adapter.toml" "$OUT_DIR/adapter.wasm" "$KEY_FILE" "$SIGNING_KEY_ID" \
-            --source-commit "${{ github.sha }}" \
+            --source-commit "$SOURCE_SHA" \
             --build-workflow "release-adapter.yml" \
-            --attestation-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            --attestation-url "https://github.com/${GH_REPO}/actions/runs/${GH_RUN_ID}"
 
-          ADAPTER_ID="official.${ADAPTER}"
-          VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('$OUT_DIR/adapter.toml','rb'))['adapter']['version'])")
-          ART_URI="${BASE_URL}/adapters/${ADAPTER_ID}/${VERSION}/adapter.wasm"
-          MAN_URI="${BASE_URL}/adapters/${ADAPTER_ID}/${VERSION}/adapter.toml"
+          ADAPTER_ID="official.${INPUT_ADAPTER}"
+          VERSION=$(python3 - "$OUT_DIR/adapter.toml" <<'PY'
+          import sys, tomllib
+          print(tomllib.load(open(sys.argv[1], "rb"))["adapter"]["version"])
+          PY
+          )
+          BASE_CLEAN="${INPUT_BASE_URL%/}"
+          ART_URI="${BASE_CLEAN}/adapters/${ADAPTER_ID}/${VERSION}/adapter.wasm"
+          MAN_URI="${BASE_CLEAN}/adapters/${ADAPTER_ID}/${VERSION}/adapter.toml"
+
+          BASE_INDEX_ARGS=()
+          if [ "$INPUT_BASE_INDEX_URL" != "bootstrap" ]; then
+            if [[ "$INPUT_BASE_INDEX_URL" != https://* ]] || [[ "$INPUT_BASE_INDEX_URL" == *$'\n'* ]]; then
+              echo "FATAL: base_index_url must be https:// or 'bootstrap'" >&2
+              exit 1
+            fi
+            BASE_INDEX_FILE="$RUNNER_TEMP/base-index.json"
+            curl -fsSL --proto '=https' --tlsv1.2 --max-time 20 -o "$BASE_INDEX_FILE" "$INPUT_BASE_INDEX_URL"
+            cargo run -p rippflow-adapter-registry --target-dir target -- \
+              verify-index "$BASE_INDEX_FILE" registry/trusted-keys.json --channel "$INPUT_CHANNEL"
+            BASE_INDEX_ARGS+=(--base-index "$BASE_INDEX_FILE")
+          fi
 
           cargo run -p rippflow-adapter-registry --target-dir target -- \
-            build-index "$OUT_DIR/index.json" "$SEQ" "$KEY_FILE" "$SIGNING_KEY_ID" \
-            --channel "$CHANNEL" \
+            build-index "$OUT_DIR/index.json" "$INPUT_SEQUENCE" "$KEY_FILE" "$SIGNING_KEY_ID" \
+            --channel "$INPUT_CHANNEL" \
             --ttl-days 30 \
+            "${BASE_INDEX_ARGS[@]}" \
             "${OUT_DIR}/adapter.toml|${ART_URI}|${MAN_URI}"
 
           cargo run -p rippflow-adapter-registry --target-dir target -- \
-            verify-index "$OUT_DIR/index.json" registry/trusted-keys.json --channel "$CHANNEL"
+            verify-index "$OUT_DIR/index.json" registry/trusted-keys.json --channel "$INPUT_CHANNEL"
 
       - name: Generate GitHub build provenance attestation
         uses: actions/attest-build-provenance@v2
