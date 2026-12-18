@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "keys": [
+    {
+      "keyId": "rippflow-adapters-ed25519-v1",
+      "algorithm": "ed25519",
+      "publisherTier": "official",
+      "publicKeyBase64": "UV+UDOUFviPEQlK2p90ONMjxun/iPC6d2iwoCdwu4qw=",
+      "status": "active",
+      "note": "Official Rippflow Agent Adapters Ed25519 verifying key (public key only; private signing keys are never committed to source control)."
+    }
+  ]
+}

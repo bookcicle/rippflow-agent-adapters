@@ -1,0 +1,2 @@
+{"type":"thread.started","thread":{"id":"thread_example_002","model":"gpt-6.3-astra"}}
+{"type":"turn.failed","error":{"message":"Authentication expired; run codex login"}}

@@ -1,0 +1,74 @@
+schema_version = 1
+
+[adapter]
+id = "official.codex"
+agent_id = "codex"
+aliases = ["codex-cli"]
+display_name = "OpenAI Codex CLI"
+description = "Official Rippflow adapter for OpenAI Codex CLI (codex app-server model discovery and codex exec delegation)"
+version = "0.1.0"
+contract_version = "1.0.0"
+compatible_host_versions = ">=0.1.4, <2.0.0"
+supported_upstream_versions = ">=0.100.0, <2.0.0"
+tested_upstream_versions = ["0.172.0"]
+platforms = [
+    "macos-arm64",
+    "macos-x86_64",
+    "linux-arm64",
+    "linux-x86_64",
+    "windows-x86_64",
+]
+execution_modes = [
+    "autonomous_cli_delegation",
+    "structured_subprocess_protocol",
+    "interactive",
+    "handoff_only",
+]
+update_channel = "stable"
+
+[publisher]
+id = "rippflow-official"
+name = "Rippflow"
+tier = "official"
+homepage = "https://rippflow.com"
+repository = "https://github.com/bookcicle/rippflow-agent-adapters"
+key_id = "rippflow-adapters-ed25519-v1"
+
+[executables]
+names = ["codex"]
+aliases = []
+app_bundles = []
+
+[capabilities]
+probe_commands = [
+    ["codex", "--version"],
+    ["codex", "login", "status"],
+    ["codex", "exec", "--help"],
+    ["codex", "resume", "--help"],
+]
+jsonrpc_probes = [
+    ["codex", "app-server"],
+]
+config_files = [
+    "~/.codex/config.toml",
+]
+indicator_files = [
+    "~/.codex/auth.json",
+]
+env_presence = [
+    "OPENAI_API_KEY",
+]
+http_hosts = [
+    "api.openai.com",
+]
+max_memory_mib = 32
+max_fuel = 100000000
+
+[artifact]
+component = "adapter.wasm"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+size_bytes = 0
+
+[provenance]
+source_commit = "uncommitted"
+build_workflow = "adapter-codex-ci.yml"

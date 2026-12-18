@@ -1,0 +1,18 @@
+[package]
+name = "rippflow-adapter-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone public WASI 0.2 Component Model conformance and security harness for Rippflow Agent Adapters"
+
+[dependencies]
+anyhow = "1"
+rippflow-adapter-registry = { path = "../registry" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasmtime = "=48.0.11"
+wasmtime-wasi = "=48.0.11"
+
+[dev-dependencies]
+tempfile = "3"

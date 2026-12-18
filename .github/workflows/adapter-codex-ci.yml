@@ -1,0 +1,38 @@
+name: Adapter CI — Official OpenAI Codex (codex)
+
+on:
+  pull_request:
+    paths:
+      - "adapters/codex/**"
+      - "wit/**"
+      - "sdk/**"
+      - "conformance/**"
+      - ".github/workflows/adapter-codex-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "adapters/codex/**"
+      - "wit/**"
+      - "sdk/**"
+  workflow_dispatch:
+
+jobs:
+  test-and-conformance:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - name: Run unit & recorded-fixture regressions (codex)
+        run: cargo test -p rippflow-adapter-codex
+      - name: Build portable WASI 0.2 component (codex)
+        run: cargo build --target wasm32-wasip2 --release --target-dir target -p rippflow-adapter-codex
+      - name: Run Wasmtime conformance & security suite (codex)
+        run: |
+          cargo run -p rippflow-adapter-conformance -- adapters/codex/adapter.toml target/wasm32-wasip2/release/rippflow_adapter_codex.wasm
+          cargo test -p rippflow-adapter-conformance --test conformance_suite official_codex_wasm_component

@@ -1,0 +1,26 @@
+name: SDK, Registry & Minimal Community Adapter CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify-workspace:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - name: Run SDK, Registry, and Adapter unit tests
+        run: cargo test --workspace --exclude rippflow-adapter-conformance
+      - name: Build all WASI 0.2 adapter components
+        run: cargo build --target wasm32-wasip2 --release --target-dir target -p rippflow-adapter-agy -p rippflow-adapter-codex -p rippflow-minimal-example-adapter
+      - name: Run full Wasmtime conformance & security suite
+        run: cargo test -p rippflow-adapter-conformance --test conformance_suite

@@ -1,0 +1,15 @@
+[package]
+name = "rippflow-adapter-agy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Official Rippflow WASI 0.2 Agent Adapter for Google Antigravity CLI (agy)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rippflow-agent-adapter-sdk = { path = "../../sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

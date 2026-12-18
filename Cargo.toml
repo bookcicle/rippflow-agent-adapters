@@ -1,0 +1,30 @@
+[workspace]
+members = [
+    "sdk",
+    "registry",
+    "conformance",
+    "adapters/agy",
+    "adapters/codex",
+    "examples/minimal-adapter",
+]
+default-members = [
+    "sdk",
+    "registry",
+    "conformance",
+    "adapters/agy",
+    "adapters/codex",
+    "examples/minimal-adapter",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/bookcicle/rippflow-agent-adapters"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

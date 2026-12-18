@@ -1,0 +1,1374 @@
+//! Official Rippflow WASI 0.2 Agent Adapter for Google Antigravity CLI (`agy`).
+//!
+//! Preserved guarantees:
+//! - Strictly distinct from Google Gemini CLI (`gemini`).
+//! - Detects `agy` (or `antigravity`) CLI as well as GUI-only Desktop IDE (`Antigravity.app`,
+//!   Linux `.desktop`, Windows Programs) with honest `HandoffOnly` + `ProviderManaged` fallback.
+//! - Discovers account-available models via read-only `agy models` (never fabricates models).
+//! - Constructs exact non-interactive CLI invocations with `--print=<prompt>` attached via `=`
+//!   AFTER all flags (`--output-format json --mode plan|accept-edits [--sandbox] [--model <m>]`)
+//!   so subsequent flags are never misparsed as the prompt and prompts starting with `-` are safe.
+//! - Requests `DelegatedToAgentSandbox` so `agy --sandbox` does not collide with nested macOS
+//!   Seatbelt while the Rippflow host still enforces staged workspace SHA-256 integrity.
+//! - Enforces strict completion evidence: exit code 0 with missing/malformed/incompatible JSON
+//!   yields `ResultDisposition::IndeterminateUnverified` (never false `VerifiedSuccess`).
+
+use rippflow_agent_adapter_sdk::helpers::{
+    evaluate_version_compatibility, extract_semver_token, is_safe_session_id,
+    normalize_explicit_model, scrub_secrets, strip_ansi_and_spinners, truncate_chars,
+};
+use rippflow_agent_adapter_sdk::{
+    export_agent_adapter, AdapterError, AdapterErrorKind, AdapterMetadata, AgentAdapter,
+    AuthMethodKind, AuthReport, AuthenticationStatus, CancellationPolicy, CapabilityReport,
+    CompatibilityProbeContext, CompatibilityReport, CompatibilityState, ExecutionMode,
+    ExecutionPlan, ExecutionRequest, ExecutionSandboxMode, FollowupRequest, HostApi,
+    InferenceLocality, InstallationReport, InstallationStatus, IntegrationKind, LogLevel,
+    ModelAvailabilityStatus, ModelDescriptor, ModelDiscoveryContext, ModelDiscoveryEvidence,
+    ModelDiscoveryOutput, ModelDiscoveryStatus, ModelSelectionSupport, OptionalCapability,
+    OutputFormat, ParsedExecutionResult, ProbeCommandRequest, ProgressChunk, ProgressEvent,
+    RawExecutionOutput, ResultDisposition, ResumeRequest, TokenUsage, VersionReport,
+    WorkingDirPolicy, ADAPTER_CONTRACT_VERSION,
+};
+use serde_json::Value;
+use std::collections::HashSet;
+
+pub const ADAPTER_ID: &str = "official.agy";
+pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SUPPORTED_UPSTREAM_RANGE: &str = ">=1.0.0, <2.0.0";
+pub const TESTED_UPSTREAM_VERSIONS: &[&str] = &["1.6.0"];
+
+#[derive(Default)]
+pub struct AntigravityWasmAdapter;
+
+impl AntigravityWasmAdapter {
+    fn resolve_cli_alias(host: &dyn HostApi) -> Option<String> {
+        for alias in ["agy", "antigravity"] {
+            if let Ok(probe) = host.which_declared_executable(alias) {
+                if probe.found {
+                    return Some(alias.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn is_gui_installed(host: &dyn HostApi) -> bool {
+        for bundle in ["Antigravity.app", "antigravity", "Antigravity"] {
+            if host.check_declared_app_bundle(bundle).unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Parses output of `agy models` (`<model_id>\t<display_name>` or double-space delimited),
+    /// tolerating ANSI styling and skipping status header lines.
+    pub fn parse_agy_models_output(raw: &str) -> Vec<ModelDescriptor> {
+        let cleaned = strip_ansi_and_spinners(raw);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for line in cleaned.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("Fetching ")
+                || trimmed.starts_with("Available ")
+                || trimmed.starts_with("Usage:")
+                || trimmed.starts_with("---")
+            {
+                continue;
+            }
+            let (id_raw, display_opt) = if let Some((left, right)) = trimmed.split_once('\t') {
+                (left.trim(), Some(right.trim()))
+            } else if let Some((left, right)) = trimmed.split_once("  ") {
+                (left.trim(), Some(right.trim()))
+            } else {
+                continue;
+            };
+            if id_raw.is_empty()
+                || id_raw.contains(' ')
+                || !seen.insert(id_raw.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let display_name = display_opt
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let provider = infer_agy_model_provider(id_raw);
+            out.push(ModelDescriptor {
+                model_id: id_raw.to_string(),
+                display_name,
+                provider,
+                runtime_id: Some("antigravity-cli".to_string()),
+                status: ModelAvailabilityStatus::AvailableForNewSessions,
+                supports_streaming: Some(true),
+                supports_tools: Some(true),
+                locality: InferenceLocality::HostedCloud,
+                usable: Some(true),
+                selection_support: ModelSelectionSupport::Explicit,
+                evidence: ModelDiscoveryEvidence::ProviderVerified,
+                discovery_source: Some("agy_cli_models".to_string()),
+                ..Default::default()
+            });
+        }
+        out
+    }
+
+    fn probe_models_command(
+        host: &dyn HostApi,
+        alias: &str,
+    ) -> (
+        AuthenticationStatus,
+        AuthMethodKind,
+        String,
+        Option<String>,
+        Vec<ModelDescriptor>,
+        ModelDiscoveryOutput,
+    ) {
+        let mut report = ModelDiscoveryOutput {
+            explicit_model_selection_supported: true,
+            automatic_model_selection_supported: true,
+            supported_selection_mechanisms: vec![
+                "cli_flag:--model".to_string(),
+                "automatic".to_string(),
+            ],
+            requires_local_model_install: false,
+            ..Default::default()
+        };
+
+        let req = ProbeCommandRequest {
+            executable_alias: alias.to_string(),
+            args: vec!["models".to_string()],
+            stdin_payload: None,
+            timeout_ms: Some(7_000),
+            max_output_bytes: Some(256 * 1024),
+        };
+
+        match host.run_declared_probe(&req) {
+            Ok(out) if !out.timed_out && out.exit_code == Some(0) => {
+                let models = Self::parse_agy_models_output(&out.stdout);
+                if !models.is_empty() {
+                    report.status = ModelDiscoveryStatus::Complete;
+                    report.evidence = ModelDiscoveryEvidence::ProviderVerified;
+                    report.source = Some("agy_cli_models".to_string());
+                    report.verified_for_runtime = true;
+                    report.default_selection_policy = Some("automatic".to_string());
+                    report.models = models.clone();
+                    report.observed_auth_status = Some(AuthenticationStatus::Authenticated);
+                    report.observed_auth_detail =
+                        Some("Authenticated via Antigravity CLI (`agy models`)".to_string());
+                    return (
+                        AuthenticationStatus::Authenticated,
+                        AuthMethodKind::OAuth,
+                        "Authenticated via Antigravity CLI (`agy models`)".to_string(),
+                        None,
+                        models,
+                        report,
+                    );
+                }
+                report.status = ModelDiscoveryStatus::ProviderManaged;
+                report.evidence = ModelDiscoveryEvidence::RuntimeReported;
+                report.source = Some("agy_cli_models".to_string());
+                report.default_selection_policy = Some("automatic".to_string());
+                report.limitation_note = Some(
+                    "`agy models` succeeded but returned no selectable model entries.".to_string(),
+                );
+                (
+                    AuthenticationStatus::Unverified,
+                    AuthMethodKind::ProviderManaged,
+                    "Antigravity CLI installed; no models returned by `agy models`".to_string(),
+                    Some("Run `agy models` locally to verify account access.".to_string()),
+                    Vec::new(),
+                    report,
+                )
+            }
+            Ok(out) => {
+                let combined = strip_ansi_and_spinners(&format!("{} {}", out.stdout, out.stderr));
+                let lower = combined.to_ascii_lowercase();
+                if out.timed_out {
+                    report.status = ModelDiscoveryStatus::Unavailable;
+                    report.failure_code = Some("timeout".to_string());
+                    report.failure_reason = Some("Timed out running `agy models`".to_string());
+                    (
+                        AuthenticationStatus::Unverified,
+                        AuthMethodKind::ProviderManaged,
+                        "Timed out checking Antigravity CLI models".to_string(),
+                        Some("Verify network connectivity and run `agy models`.".to_string()),
+                        Vec::new(),
+                        report,
+                    )
+                } else if lower.contains("expired") || lower.contains("session expired") {
+                    report.status = ModelDiscoveryStatus::AuthenticationRequired;
+                    report.failure_code = Some("auth_expired".to_string());
+                    report.failure_reason =
+                        Some("Antigravity CLI authentication session has expired.".to_string());
+                    report.observed_auth_status = Some(AuthenticationStatus::AuthenticationExpired);
+                    (
+                        AuthenticationStatus::AuthenticationExpired,
+                        AuthMethodKind::OAuth,
+                        "Antigravity CLI login has expired. Sign in again with `agy`.".to_string(),
+                        Some(
+                            "Run `agy login` (or open Antigravity) to refresh sign-in.".to_string(),
+                        ),
+                        Vec::new(),
+                        report,
+                    )
+                } else if lower.contains("sign in")
+                    || lower.contains("login")
+                    || lower.contains("unauthenticated")
+                    || lower.contains("not authenticated")
+                    || lower.contains("auth")
+                {
+                    report.status = ModelDiscoveryStatus::AuthenticationRequired;
+                    report.failure_code = Some("auth_required".to_string());
+                    report.failure_reason = Some(
+                        "Antigravity CLI requires sign-in before models can be discovered."
+                            .to_string(),
+                    );
+                    report.observed_auth_status =
+                        Some(AuthenticationStatus::AuthenticationRequired);
+                    (
+                        AuthenticationStatus::AuthenticationRequired,
+                        AuthMethodKind::None,
+                        "Sign in to Antigravity to enable model discovery and execution."
+                            .to_string(),
+                        Some("Run `agy login` or sign in inside Antigravity.".to_string()),
+                        Vec::new(),
+                        report,
+                    )
+                } else {
+                    report.status = ModelDiscoveryStatus::Unavailable;
+                    report.failure_code = Some("probe_failed".to_string());
+                    report.failure_reason = Some(scrub_secrets(
+                        combined
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("`agy models` returned a non-zero exit status"),
+                    ));
+                    (
+                        AuthenticationStatus::Unverified,
+                        AuthMethodKind::ProviderManaged,
+                        "Unable to verify Antigravity CLI model catalog".to_string(),
+                        Some("Run `agy models` locally to inspect diagnostics.".to_string()),
+                        Vec::new(),
+                        report,
+                    )
+                }
+            }
+            Err(err) => {
+                report.status = ModelDiscoveryStatus::Unavailable;
+                report.failure_code = Some(err.code.clone());
+                report.failure_reason = Some(scrub_secrets(&err.message));
+                (
+                    AuthenticationStatus::Unverified,
+                    AuthMethodKind::ProviderManaged,
+                    "Unable to run `agy models`".to_string(),
+                    Some("Verify `agy` CLI installation and adapter permissions.".to_string()),
+                    Vec::new(),
+                    report,
+                )
+            }
+        }
+    }
+
+    fn build_non_interactive_plan(
+        alias: String,
+        prompt: &str,
+        requested_model: Option<&str>,
+        allow_workspace_write: bool,
+        session_id: Option<&str>,
+        launch_summary: String,
+    ) -> Result<ExecutionPlan, AdapterError> {
+        let normalized_model = normalize_explicit_model(requested_model);
+        if let Some(sid) = session_id {
+            if !is_safe_session_id(sid) {
+                return Err(AdapterError::new(
+                    AdapterErrorKind::InvalidRequest,
+                    "invalid_session_id",
+                    "Requested Antigravity conversation ID contains disallowed characters.",
+                ));
+            }
+        }
+
+        let mut args = vec![
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--mode".to_string(),
+            if allow_workspace_write {
+                "accept-edits".to_string()
+            } else {
+                "plan".to_string()
+            },
+        ];
+        if !allow_workspace_write {
+            args.push("--sandbox".to_string());
+        }
+        if let Some(ref m) = normalized_model {
+            args.push("--model".to_string());
+            args.push(m.clone());
+        }
+        if let Some(sid) = session_id {
+            args.push("--conversation".to_string());
+            args.push(sid.to_string());
+        }
+        // CRITICAL: Attach prompt directly to `--print=<prompt>` AFTER all other flags so
+        // `agy` never parses subsequent flags as the prompt and leading `-` prompts are safe.
+        args.push(format!("--print={prompt}"));
+
+        Ok(ExecutionPlan {
+            executable_alias: alias,
+            args,
+            stdin_payload: None,
+            working_dir_policy: WorkingDirPolicy::UseSandboxCwd,
+            // Avoid nested macOS Seatbelt conflict with `agy --sandbox`; host still enforces
+            // staged read-only copy and SHA-256 verification.
+            sandbox_mode: ExecutionSandboxMode::DelegatedToAgentSandbox,
+            env_overrides: vec![],
+            expected_output_format: OutputFormat::JsonDocument,
+            requires_structured_completion_evidence: true,
+            requested_model: normalized_model,
+            requested_session_id: session_id.map(ToString::to_string),
+            launch_summary,
+        })
+    }
+}
+
+fn infer_agy_model_provider(model_id: &str) -> String {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.starts_with("claude-") {
+        "anthropic".to_string()
+    } else if lower.starts_with("gpt-") || lower.starts_with("o1") || lower.starts_with("o3") {
+        "openai".to_string()
+    } else {
+        "google".to_string()
+    }
+}
+
+impl AgentAdapter for AntigravityWasmAdapter {
+    fn describe(&self) -> AdapterMetadata {
+        AdapterMetadata {
+            adapter_id: ADAPTER_ID.to_string(),
+            agent_id: "antigravity".to_string(),
+            agent_aliases: vec!["agy".to_string()],
+            display_name: "Antigravity".to_string(),
+            description:
+                "Official Rippflow adapter for Google Antigravity CLI (agy) with Desktop IDE handoff fallback."
+                    .to_string(),
+            provider: "google".to_string(),
+            adapter_version: ADAPTER_VERSION.to_string(),
+            contract_version: ADAPTER_CONTRACT_VERSION.to_string(),
+            integration_kind: IntegrationKind::IdeAgent,
+            inference_locality: InferenceLocality::HostedCloud,
+            supported_execution_modes: vec![
+                ExecutionMode::AutonomousCliDelegation,
+                ExecutionMode::Interactive,
+                ExecutionMode::HandoffOnly,
+            ],
+            optional_capabilities: vec![
+                OptionalCapability::VersionDetection,
+                OptionalCapability::CompatibilityProbing,
+                OptionalCapability::AuthenticationDiscovery,
+                OptionalCapability::ModelDiscovery,
+                OptionalCapability::AutonomousExecution,
+                OptionalCapability::ProgressStreaming,
+                OptionalCapability::SessionResume,
+                OptionalCapability::FollowupMessages,
+                OptionalCapability::Cancellation,
+                OptionalCapability::GuiHandoffFallback,
+                OptionalCapability::HealthCheck,
+            ],
+            declared_executables: vec!["agy".to_string(), "antigravity".to_string()],
+            declared_app_bundles: vec![
+                "Antigravity.app".to_string(),
+                "antigravity".to_string(),
+                "Antigravity".to_string(),
+            ],
+            supported_upstream_range: SUPPORTED_UPSTREAM_RANGE.to_string(),
+            tested_upstream_versions: TESTED_UPSTREAM_VERSIONS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            default_discovery_ttl_ms: 120_000,
+            max_concurrency: 2,
+        }
+    }
+
+    fn detect_installation(&self, host: &dyn HostApi) -> InstallationReport {
+        let cli_alias = Self::resolve_cli_alias(host);
+        let gui_installed = Self::is_gui_installed(host);
+        if let Some(alias) = cli_alias {
+            InstallationReport {
+                status: InstallationStatus::Installed,
+                active_executable_alias: Some(alias.clone()),
+                cli_installed: true,
+                gui_installed,
+                runtime_id: "antigravity-cli".to_string(),
+                runtime_name: "Antigravity CLI (agy)".to_string(),
+                detail: Some(format!("Detected `{alias}` CLI executable.")),
+                install_guidance: None,
+            }
+        } else if gui_installed {
+            InstallationReport {
+                status: InstallationStatus::Installed,
+                active_executable_alias: None,
+                cli_installed: false,
+                gui_installed: true,
+                runtime_id: "antigravity-gui".to_string(),
+                runtime_name: "Antigravity Desktop IDE".to_string(),
+                detail: Some(
+                    "Detected Antigravity Desktop IDE without `agy` CLI on PATH (handoff-only)."
+                        .to_string(),
+                ),
+                install_guidance: Some(
+                    "Install the `agy` CLI (`curl -fsSL https://antigravity.google/cli/install.sh | bash`) for model listing and autonomous delegation."
+                        .to_string(),
+                ),
+            }
+        } else {
+            InstallationReport {
+                status: InstallationStatus::NotInstalled,
+                active_executable_alias: None,
+                cli_installed: false,
+                gui_installed: false,
+                runtime_id: "antigravity-cli".to_string(),
+                runtime_name: "Antigravity CLI (agy)".to_string(),
+                detail: Some("Neither `agy` CLI nor Antigravity Desktop IDE was detected.".to_string()),
+                install_guidance: Some(
+                    "Install Antigravity CLI: curl -fsSL https://antigravity.google/cli/install.sh | bash"
+                        .to_string(),
+                ),
+            }
+        }
+    }
+
+    fn detect_version(&self, host: &dyn HostApi) -> VersionReport {
+        let Some(alias) = Self::resolve_cli_alias(host) else {
+            return VersionReport {
+                raw_output: None,
+                normalized_version: None,
+                protocol_version: None,
+                detected: false,
+                detail: Some("`agy` CLI is not installed.".to_string()),
+            };
+        };
+        let req = ProbeCommandRequest {
+            executable_alias: alias,
+            args: vec!["--version".to_string()],
+            stdin_payload: None,
+            timeout_ms: Some(3_000),
+            max_output_bytes: Some(8192),
+        };
+        match host.run_declared_probe(&req) {
+            Ok(out) if !out.timed_out && out.exit_code == Some(0) => {
+                let combined = strip_ansi_and_spinners(&format!("{}\n{}", out.stdout, out.stderr));
+                let first_line = combined
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| truncate_chars(l.trim(), 80));
+                let normalized = first_line.as_deref().and_then(extract_semver_token);
+                VersionReport {
+                    raw_output: first_line.clone(),
+                    normalized_version: normalized.clone(),
+                    protocol_version: Some("agy-json-v1".to_string()),
+                    detected: first_line.is_some(),
+                    detail: normalized.map(|v| format!("Detected Antigravity CLI {v}")),
+                }
+            }
+            Ok(out) => VersionReport {
+                raw_output: None,
+                normalized_version: None,
+                protocol_version: None,
+                detected: false,
+                detail: Some(format!(
+                    "`agy --version` failed (exit={:?}, timed_out={})",
+                    out.exit_code, out.timed_out
+                )),
+            },
+            Err(err) => VersionReport {
+                raw_output: None,
+                normalized_version: None,
+                protocol_version: None,
+                detected: false,
+                detail: Some(scrub_secrets(&err.message)),
+            },
+        }
+    }
+
+    fn probe_compatibility(
+        &self,
+        host: &dyn HostApi,
+        ctx: &CompatibilityProbeContext,
+    ) -> CompatibilityReport {
+        if !ctx.cli_installed {
+            if ctx.gui_installed {
+                return CompatibilityReport {
+                    state: CompatibilityState::Degraded,
+                    autonomous_execution_compatible: false,
+                    handoff_fallback_available: true,
+                    upstream_version: None,
+                    protocol_negotiated: Some("gui-handoff".to_string()),
+                    diagnostics: vec![
+                        "Antigravity Desktop IDE detected without `agy` CLI; autonomous delegation is unavailable.".to_string(),
+                    ],
+                    recovery_guidance: Some(
+                        "Use manual Wormhole handoffs or install the `agy` CLI for autonomous execution.".to_string(),
+                    ),
+                };
+            }
+            return CompatibilityReport {
+                state: CompatibilityState::Unavailable,
+                autonomous_execution_compatible: false,
+                handoff_fallback_available: false,
+                upstream_version: None,
+                protocol_negotiated: None,
+                diagnostics: vec!["Antigravity is not installed on this host.".to_string()],
+                recovery_guidance: Some("Install Antigravity CLI (`agy`).".to_string()),
+            };
+        }
+
+        let (mut state, mut diagnostics) = evaluate_version_compatibility(
+            ctx.detected_version.as_deref(),
+            SUPPORTED_UPSTREAM_RANGE,
+            TESTED_UPSTREAM_VERSIONS,
+        );
+
+        let mut autonomous_ok = state != CompatibilityState::Incompatible;
+
+        // Capability-probe `--help` when CLI is available to detect removed or renamed flags
+        // before running autonomous tasks.
+        if let Some(alias) = Self::resolve_cli_alias(host) {
+            let help_req = ProbeCommandRequest {
+                executable_alias: alias,
+                args: vec!["--help".to_string()],
+                stdin_payload: None,
+                timeout_ms: Some(3_000),
+                max_output_bytes: Some(64 * 1024),
+            };
+            if let Ok(help_out) = host.run_declared_probe(&help_req) {
+                if !help_out.timed_out && help_out.exit_code == Some(0) {
+                    let text = strip_ansi_and_spinners(&format!(
+                        "{}\n{}",
+                        help_out.stdout, help_out.stderr
+                    ));
+                    if !text.trim().is_empty() {
+                        let missing: Vec<&str> = ["--print", "--output-format", "--mode"]
+                            .into_iter()
+                            .filter(|flag| !text.contains(flag))
+                            .collect();
+                        if !missing.is_empty() {
+                            autonomous_ok = false;
+                            state = if ctx.gui_installed {
+                                CompatibilityState::Degraded
+                            } else {
+                                CompatibilityState::Incompatible
+                            };
+                            diagnostics.push(format!(
+                                "Upstream `agy --help` is missing required non-interactive flag(s): {}",
+                                missing.join(", ")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let recovery_guidance = if !autonomous_ok {
+            Some(
+                "Update the official Antigravity adapter (`rippflow agents update agy`) or use manual Wormhole handoffs while upstream CLI compatibility is updated."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        CompatibilityReport {
+            state,
+            autonomous_execution_compatible: autonomous_ok,
+            handoff_fallback_available: true,
+            upstream_version: ctx.detected_version.clone(),
+            protocol_negotiated: Some("agy-json-v1".to_string()),
+            diagnostics,
+            recovery_guidance,
+        }
+    }
+
+    fn discover_authentication(&self, host: &dyn HostApi) -> AuthReport {
+        if let Some(alias) = Self::resolve_cli_alias(host) {
+            let (status, method, detail, remediation, _, _) =
+                Self::probe_models_command(host, &alias);
+            AuthReport {
+                status,
+                method,
+                detail,
+                remediation,
+            }
+        } else if Self::is_gui_installed(host) {
+            AuthReport {
+                status: AuthenticationStatus::Unverified,
+                method: AuthMethodKind::ProviderManaged,
+                detail: "Authentication is managed inside the Antigravity application".to_string(),
+                remediation: None,
+            }
+        } else {
+            AuthReport {
+                status: AuthenticationStatus::Unknown,
+                method: AuthMethodKind::None,
+                detail: "Antigravity is not installed.".to_string(),
+                remediation: Some("Install Antigravity CLI (`agy`).".to_string()),
+            }
+        }
+    }
+
+    fn discover_models(
+        &self,
+        host: &dyn HostApi,
+        ctx: &ModelDiscoveryContext,
+    ) -> ModelDiscoveryOutput {
+        if ctx.cli_installed {
+            if let Some(alias) = Self::resolve_cli_alias(host) {
+                return Self::probe_models_command(host, &alias).5;
+            }
+        }
+        if ctx.gui_installed {
+            return ModelDiscoveryOutput {
+                status: ModelDiscoveryStatus::ProviderManaged,
+                evidence: ModelDiscoveryEvidence::Unknown,
+                default_selection_policy: Some("provider_managed".to_string()),
+                explicit_model_selection_supported: false,
+                automatic_model_selection_supported: true,
+                limitation_note: Some(
+                    "Models are managed internally by the Antigravity application. Install the `agy` CLI to enumerate available models."
+                        .to_string(),
+                ),
+                ..Default::default()
+            };
+        }
+        ModelDiscoveryOutput {
+            status: ModelDiscoveryStatus::Unavailable,
+            evidence: ModelDiscoveryEvidence::Unknown,
+            failure_code: Some("not_installed".to_string()),
+            failure_reason: Some("Antigravity CLI is not installed.".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn discover_capabilities(&self, host: &dyn HostApi) -> CapabilityReport {
+        if Self::resolve_cli_alias(host).is_some() {
+            CapabilityReport {
+                capabilities: vec![
+                    "coding".to_string(),
+                    "code-review".to_string(),
+                    "testing".to_string(),
+                    "investigation".to_string(),
+                    "json-output".to_string(),
+                ],
+                verified_capabilities: vec!["json-output".to_string()],
+                supported_task_types: vec![
+                    "coding".to_string(),
+                    "code-review".to_string(),
+                    "testing".to_string(),
+                    "investigation".to_string(),
+                ],
+                supported_input_types: vec!["text".to_string(), "workspace".to_string()],
+                supported_output_types: vec!["text".to_string(), "json".to_string()],
+                supported_execution_modes: vec![
+                    ExecutionMode::AutonomousCliDelegation,
+                    ExecutionMode::Interactive,
+                    ExecutionMode::HandoffOnly,
+                ],
+                interactive: true,
+                handoff_only: false,
+                session_creation_supported: true,
+                existing_session_targeting_supported: true,
+                workspace_restrictions: vec!["respects-local-workspace-permissions".to_string()],
+                compatibility_note: Some(
+                    "Uses official `agy models` for model discovery and `agy --output-format json --mode ... --print=<prompt>` for non-interactive execution. Distinct from Gemini CLI."
+                        .to_string(),
+                ),
+            }
+        } else {
+            CapabilityReport {
+                capabilities: vec![
+                    "handoff".to_string(),
+                    "coding".to_string(),
+                    "ide".to_string(),
+                ],
+                verified_capabilities: vec!["handoff".to_string()],
+                supported_task_types: vec!["handoff".to_string()],
+                supported_input_types: vec!["text".to_string(), "packet".to_string()],
+                supported_output_types: vec!["report".to_string()],
+                supported_execution_modes: vec![ExecutionMode::HandoffOnly],
+                interactive: true,
+                handoff_only: true,
+                session_creation_supported: false,
+                existing_session_targeting_supported: false,
+                workspace_restrictions: vec![],
+                compatibility_note: Some(
+                    "Installed as a desktop IDE app without `agy` CLI on PATH. Available for manual handoffs; install `agy` CLI to enable model listing and autonomous execution."
+                        .to_string(),
+                ),
+            }
+        }
+    }
+
+    fn prepare_execution(
+        &self,
+        host: &dyn HostApi,
+        req: &ExecutionRequest,
+    ) -> Result<ExecutionPlan, AdapterError> {
+        let Some(alias) = Self::resolve_cli_alias(host) else {
+            return Err(AdapterError::new(
+                AdapterErrorKind::NotInstalled,
+                "agy_cli_missing",
+                "Antigravity is installed as a GUI-only handoff agent without the `agy` CLI; use manual handoff or install `agy`.",
+            )
+            .with_guidance("Install `agy` CLI or switch to manual Wormhole handoff."));
+        };
+        let prompt = format!("Task: {}\n\n{}", req.title, req.instructions);
+        host.emit_diagnostic(
+            LogLevel::Info,
+            "agy_prepare_exec",
+            "Prepared Antigravity CLI non-interactive execution plan",
+        );
+        Self::build_non_interactive_plan(
+            alias,
+            &prompt,
+            req.requested_model.as_deref(),
+            req.allow_workspace_write,
+            req.session_id.as_deref(),
+            "Launching Antigravity CLI non-interactive execution".to_string(),
+        )
+    }
+
+    fn prepare_resume(
+        &self,
+        host: &dyn HostApi,
+        req: &ResumeRequest,
+    ) -> Result<ExecutionPlan, AdapterError> {
+        let Some(alias) = Self::resolve_cli_alias(host) else {
+            return Err(AdapterError::new(
+                AdapterErrorKind::NotInstalled,
+                "agy_cli_missing",
+                "`agy` CLI is required to resume an Antigravity conversation.",
+            ));
+        };
+        let prompt = req
+            .prompt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Continue the active conversation and report current status.");
+        Self::build_non_interactive_plan(
+            alias,
+            prompt,
+            req.requested_model.as_deref(),
+            req.allow_workspace_write,
+            Some(&req.session_id),
+            format!("Resuming Antigravity conversation {}", req.session_id),
+        )
+    }
+
+    fn prepare_followup(
+        &self,
+        host: &dyn HostApi,
+        req: &FollowupRequest,
+    ) -> Result<ExecutionPlan, AdapterError> {
+        let Some(alias) = Self::resolve_cli_alias(host) else {
+            return Err(AdapterError::new(
+                AdapterErrorKind::NotInstalled,
+                "agy_cli_missing",
+                "`agy` CLI is required to send a follow-up to an Antigravity conversation.",
+            ));
+        };
+        Self::build_non_interactive_plan(
+            alias,
+            &req.message,
+            req.requested_model.as_deref(),
+            req.allow_workspace_write,
+            Some(&req.session_id),
+            format!(
+                "Sending follow-up to Antigravity conversation {}",
+                req.session_id
+            ),
+        )
+    }
+
+    fn parse_progress(&self, chunk: &ProgressChunk) -> Vec<ProgressEvent> {
+        let cleaned = strip_ansi_and_spinners(&chunk.data);
+        let mut events = Vec::new();
+        for line in cleaned.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                let status = val.get("status").and_then(Value::as_str);
+                let conv = val
+                    .get("conversation_id")
+                    .or_else(|| val.get("session_id"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let model = val
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                if status.is_some() || conv.is_some() || model.is_some() {
+                    events.push(ProgressEvent {
+                        kind: "agy_json_event".to_string(),
+                        message: status
+                            .map(|s| format!("Antigravity reported status: {s}"))
+                            .unwrap_or_else(|| "Antigravity emitted structured output".to_string()),
+                        progress_pct: if status.is_some() { Some(95) } else { None },
+                        model_observed: model,
+                        session_id_observed: conv,
+                        data_json: None,
+                    });
+                }
+            }
+        }
+        events
+    }
+
+    fn parse_result(&self, raw: &RawExecutionOutput) -> ParsedExecutionResult {
+        let clean_out = scrub_secrets(&strip_ansi_and_spinners(&raw.stdout));
+        let clean_err = scrub_secrets(&strip_ansi_and_spinners(&raw.stderr));
+
+        if raw.cancelled {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::Cancelled,
+                compatibility: CompatibilityState::Verified,
+                summary: "Antigravity task cancelled".to_string(),
+                confirmed_model: None,
+                session_id: raw.requested_session_id.clone(),
+                output_json: None,
+                usage: Some(TokenUsage {
+                    duration_ms: Some(raw.duration_ms),
+                    ..Default::default()
+                }),
+                error_code: Some("cancelled".to_string()),
+                error_message: Some("Cancelled by requester".to_string()),
+                diagnostics: vec![],
+                recovery_guidance: None,
+                side_effects_possible: true,
+            };
+        }
+
+        if raw.timed_out {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::TimedOut,
+                compatibility: CompatibilityState::Verified,
+                summary: "Antigravity task timed out".to_string(),
+                confirmed_model: None,
+                session_id: raw.requested_session_id.clone(),
+                output_json: None,
+                usage: Some(TokenUsage {
+                    duration_ms: Some(raw.duration_ms),
+                    ..Default::default()
+                }),
+                error_code: Some("timed_out".to_string()),
+                error_message: Some("Timed out before completion".to_string()),
+                diagnostics: vec![],
+                recovery_guidance: Some("Inspect workspace state before retrying.".to_string()),
+                side_effects_possible: true,
+            };
+        }
+
+        let parsed = parse_agy_json_payload(&clean_out);
+
+        let confirmed_model = parsed
+            .as_ref()
+            .and_then(|v| v.get("model").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let session_id = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("conversation_id")
+                    .or_else(|| v.get("session_id"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let status_str = parsed
+            .as_ref()
+            .and_then(|v| v.get("status").and_then(Value::as_str))
+            .map(str::trim);
+        let is_error_flag = parsed
+            .as_ref()
+            .and_then(|v| v.get("is_error").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let response_text = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("response")
+                    .or_else(|| v.get("result"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let json_error = parsed
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let usage = Some(TokenUsage {
+            input_tokens: parsed
+                .as_ref()
+                .and_then(|v| v.pointer("/usage/input_tokens").and_then(Value::as_u64)),
+            output_tokens: parsed
+                .as_ref()
+                .and_then(|v| v.pointer("/usage/output_tokens").and_then(Value::as_u64)),
+            thinking_tokens: parsed
+                .as_ref()
+                .and_then(|v| v.pointer("/usage/thinking_tokens").and_then(Value::as_u64)),
+            cache_read_tokens: parsed.as_ref().and_then(|v| {
+                v.pointer("/usage/cache_read_tokens")
+                    .and_then(Value::as_u64)
+            }),
+            total_tokens: parsed
+                .as_ref()
+                .and_then(|v| v.pointer("/usage/total_tokens").and_then(Value::as_u64)),
+            duration_ms: Some(raw.duration_ms),
+        });
+
+        let status_explicitly_ok = status_str.is_some_and(|s| {
+            s.eq_ignore_ascii_case("success")
+                || s.eq_ignore_ascii_case("completed")
+                || s.eq_ignore_ascii_case("ok")
+        });
+        let status_explicitly_failed = status_str.is_some() && !status_explicitly_ok;
+
+        // Non-zero exit or structured error/failure status -> VerifiedFailure.
+        if raw.exit_code != Some(0)
+            || status_explicitly_failed
+            || is_error_flag
+            || json_error.is_some()
+        {
+            let err_detail = json_error
+                .clone()
+                .or_else(|| {
+                    (!clean_err.trim().is_empty()).then(|| truncate_chars(&clean_err, 2000))
+                })
+                .or_else(|| response_text.clone())
+                .unwrap_or_else(|| {
+                    format!("Antigravity CLI exited with status {:?}", raw.exit_code)
+                });
+            let summary = json_error
+                .or_else(|| response_text.clone())
+                .map(|s| truncate_chars(&s, 400))
+                .unwrap_or_else(|| {
+                    format!("Antigravity CLI exited with status {:?}", raw.exit_code)
+                });
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::VerifiedFailure,
+                compatibility: CompatibilityState::Verified,
+                summary,
+                confirmed_model,
+                session_id,
+                output_json: parsed.map(|v| v.to_string()).or_else(|| {
+                    Some(
+                        serde_json::json!({
+                            "stdout": truncate_chars(&clean_out, 8192),
+                            "stderr": truncate_chars(&clean_err, 4096),
+                            "exitCode": raw.exit_code,
+                        })
+                        .to_string(),
+                    )
+                }),
+                usage,
+                error_code: Some(if raw.exit_code == Some(2) {
+                    "cli_argument_error".to_string()
+                } else {
+                    "upstream_execution_failed".to_string()
+                }),
+                error_message: Some(err_detail),
+                diagnostics: if clean_err.trim().is_empty() {
+                    vec![]
+                } else {
+                    vec![truncate_chars(&clean_err, 1024)]
+                },
+                recovery_guidance: if raw.exit_code == Some(2) {
+                    Some(
+                        "Antigravity CLI rejected command arguments (exit 2). Check `rippflow agents doctor` or update the `agy` adapter."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                },
+                side_effects_possible: true,
+            };
+        }
+
+        // P0: Exit code 0 MUST still supply valid structured JSON completion evidence!
+        let Some(ref obj) = parsed else {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: CompatibilityState::Incompatible,
+                summary:
+                    "Antigravity CLI exited 0 without valid JSON completion evidence; outcome is unverified."
+                        .to_string(),
+                confirmed_model: None,
+                session_id: None,
+                output_json: Some(
+                    serde_json::json!({
+                        "indeterminate": true,
+                        "exitCode": 0,
+                        "stdoutSample": truncate_chars(&clean_out, 4096),
+                        "stderrSample": truncate_chars(&clean_err, 2048),
+                    })
+                    .to_string(),
+                ),
+                usage,
+                error_code: Some("unverified_completion_schema".to_string()),
+                error_message: Some(
+                    "Exit code 0 received, but stdout was empty, truncated, or not a valid Antigravity JSON object."
+                        .to_string(),
+                ),
+                diagnostics: vec![
+                    format!("stdout_preview: {}", truncate_chars(clean_out.trim(), 512)),
+                ],
+                recovery_guidance: Some(
+                    "Do not auto-retry side-effecting work. Inspect the workspace and update the `agy` adapter (`rippflow agents update agy`) or fall back to manual handoff."
+                        .to_string(),
+                ),
+                side_effects_possible: true,
+            };
+        };
+
+        // Require explicit completion evidence (status == SUCCESS/OK/COMPLETED AND/OR non-empty response/result).
+        if !status_explicitly_ok && response_text.is_none() {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: CompatibilityState::Incompatible,
+                summary:
+                    "Antigravity JSON output lacked required completion fields (`status` / `response`); outcome is unverified."
+                        .to_string(),
+                confirmed_model,
+                session_id,
+                output_json: Some(obj.to_string()),
+                usage,
+                error_code: Some("missing_completion_evidence".to_string()),
+                error_message: Some(
+                    "Upstream JSON schema changed: neither a recognized success `status` nor a non-empty `response`/`result` field was present."
+                        .to_string(),
+                ),
+                diagnostics: vec![format!(
+                    "observed_keys: {:?}",
+                    obj.as_object()
+                        .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                )],
+                recovery_guidance: Some(
+                    "Inspect local workspace changes before retrying; update the `agy` adapter for the new upstream output schema."
+                        .to_string(),
+                ),
+                side_effects_possible: true,
+            };
+        }
+
+        // Reject silent session mismatch if host asked for a specific conversation ID and upstream returned a different one.
+        if let (Some(req_sid), Some(actual_sid)) =
+            (raw.requested_session_id.as_deref(), session_id.as_deref())
+        {
+            if !req_sid.eq_ignore_ascii_case(actual_sid) {
+                return ParsedExecutionResult {
+                    disposition: ResultDisposition::IndeterminateUnverified,
+                    compatibility: CompatibilityState::Degraded,
+                    summary: format!(
+                        "Antigravity returned conversation '{actual_sid}' instead of requested '{req_sid}'; refusing silent session substitution."
+                    ),
+                    confirmed_model,
+                    session_id: session_id.clone(),
+                    output_json: Some(obj.to_string()),
+                    usage,
+                    error_code: Some("session_mismatch".to_string()),
+                    error_message: Some(format!(
+                        "Requested session '{req_sid}', but upstream reported '{actual_sid}'."
+                    )),
+                    diagnostics: vec![],
+                    recovery_guidance: Some(
+                        "Verify conversation history before continuing.".to_string(),
+                    ),
+                    side_effects_possible: true,
+                };
+            }
+        }
+
+        let summary = response_text
+            .as_deref()
+            .map(|s| truncate_chars(s, 400))
+            .unwrap_or_else(|| "Antigravity CLI task completed".to_string());
+
+        ParsedExecutionResult {
+            disposition: ResultDisposition::VerifiedSuccess,
+            compatibility: CompatibilityState::Verified,
+            summary,
+            confirmed_model,
+            session_id,
+            output_json: Some(obj.to_string()),
+            usage,
+            error_code: None,
+            error_message: None,
+            diagnostics: vec![],
+            recovery_guidance: None,
+            side_effects_possible: false,
+        }
+    }
+
+    fn cancellation_capabilities(&self) -> CancellationPolicy {
+        CancellationPolicy {
+            supports_process_termination: true,
+            supports_graceful_signal: true,
+            supports_protocol_cancel: false,
+            grace_period_ms: 2_000,
+            note: Some(
+                "Host terminates the managed `agy` process cleanly when cancelled.".to_string(),
+            ),
+        }
+    }
+}
+
+/// Parses an Antigravity JSON object from stdout, tolerating leading/trailing non-JSON banner lines.
+fn parse_agy_json_payload(clean_out: &str) -> Option<Value> {
+    let trimmed = clean_out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    // Fallback: locate the last JSON object line when upstream emits a non-JSON preamble.
+    for line in trimmed.lines().rev() {
+        let l = line.trim();
+        if l.starts_with('{') && l.ends_with('}') {
+            if let Ok(v) = serde_json::from_str::<Value>(l) {
+                if v.is_object() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+export_agent_adapter!(AntigravityWasmAdapter);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rippflow_agent_adapter_sdk::testing::MockHost;
+    use rippflow_agent_adapter_sdk::{ProbeCommandResponse, WorkspaceAccessMode};
+
+    #[test]
+    fn agy_cli_discovery_and_models_fixture() {
+        let host = MockHost::new()
+            .with_executable("agy", true)
+            .with_probe(
+                "agy",
+                &["--version"],
+                ProbeCommandResponse {
+                    exit_code: Some(0),
+                    stdout: "agy 1.6.0\n".to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_probe(
+                "agy",
+                &["--help"],
+                ProbeCommandResponse {
+                    exit_code: Some(0),
+                    stdout: "Usage: agy --output-format json --mode plan --sandbox --print=<prompt>\n"
+                        .to_string(),
+                    ..Default::default()
+                },
+            )
+            .with_probe(
+                "agy",
+                &["models"],
+                ProbeCommandResponse {
+                    exit_code: Some(0),
+                    stdout: "Fetching available models...\ngemini-4-neon-low\tGemini 4 Neon Low\nclaude-sonnet-4-6\tClaude Sonnet 4.6\n".to_string(),
+                    ..Default::default()
+                },
+            );
+
+        let adapter = AntigravityWasmAdapter;
+        let install = adapter.detect_installation(&host);
+        assert_eq!(install.status, InstallationStatus::Installed);
+        assert!(install.cli_installed);
+
+        let ver = adapter.detect_version(&host);
+        assert_eq!(ver.normalized_version.as_deref(), Some("1.6.0"));
+
+        let compat = adapter.probe_compatibility(
+            &host,
+            &CompatibilityProbeContext {
+                detected_version: ver.normalized_version.clone(),
+                cli_installed: true,
+                gui_installed: false,
+            },
+        );
+        assert_eq!(compat.state, CompatibilityState::Verified);
+        assert!(compat.autonomous_execution_compatible);
+
+        let auth = adapter.discover_authentication(&host);
+        assert_eq!(auth.status, AuthenticationStatus::Authenticated);
+        assert_eq!(auth.method, AuthMethodKind::OAuth);
+
+        let models = adapter.discover_models(
+            &host,
+            &ModelDiscoveryContext {
+                auth_status: auth.status,
+                auth_method: auth.method,
+                cli_installed: true,
+                gui_installed: false,
+            },
+        );
+        assert_eq!(models.status, ModelDiscoveryStatus::Complete);
+        assert_eq!(models.models.len(), 2);
+        assert_eq!(models.models[0].provider, "google");
+        assert_eq!(models.models[1].provider, "anthropic");
+    }
+
+    #[test]
+    fn agy_gui_only_is_honest_handoff_only() {
+        let host = MockHost::new().with_app_bundle("Antigravity.app");
+        let adapter = AntigravityWasmAdapter;
+        let install = adapter.detect_installation(&host);
+        assert_eq!(install.status, InstallationStatus::Installed);
+        assert!(!install.cli_installed);
+        assert!(install.gui_installed);
+
+        let caps = adapter.discover_capabilities(&host);
+        assert!(caps.handoff_only);
+
+        let auth = adapter.discover_authentication(&host);
+        assert_eq!(auth.status, AuthenticationStatus::Unverified);
+        assert_eq!(auth.method, AuthMethodKind::ProviderManaged);
+    }
+
+    #[test]
+    fn agy_prepare_execution_attaches_print_after_all_flags() {
+        let host = MockHost::new().with_executable("agy", true);
+        let adapter = AntigravityWasmAdapter;
+        let plan = adapter
+            .prepare_execution(
+                &host,
+                &ExecutionRequest {
+                    task_id: "t1".into(),
+                    title: "Test".into(),
+                    instructions: "-start with dash".into(),
+                    requested_model: Some("gemini-4-neon-low".into()),
+                    reasoning_effort: None,
+                    workspace_mode: WorkspaceAccessMode::ReadOnly,
+                    allow_workspace_write: false,
+                    allow_network_access: false,
+                    sandbox_cwd: "/tmp/ws".into(),
+                    timeout_secs: 60,
+                    session_id: None,
+                    metadata_json: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(plan.executable_alias, "agy");
+        assert_eq!(
+            plan.sandbox_mode,
+            ExecutionSandboxMode::DelegatedToAgentSandbox
+        );
+        assert!(plan.requires_structured_completion_evidence);
+        assert!(plan.args.last().unwrap().starts_with("--print=Task: Test"));
+        assert!(!plan.args.iter().any(|a| a == "--print"));
+    }
+
+    #[test]
+    fn agy_parse_result_extracts_verified_success_with_unknown_additive_fields() {
+        let adapter = AntigravityWasmAdapter;
+        let res = adapter.parse_result(&RawExecutionOutput {
+            task_id: "t1".into(),
+            exit_code: Some(0),
+            stdout: "\x1b[32m{\"conversation_id\":\"conv-9\",\"status\":\"SUCCESS\",\"response\":\"WORMHOLE-AGY-OK\",\"futureField\":123,\"usage\":{\"input_tokens\":100,\"output_tokens\":25}}\x1b[0m\n".into(),
+            stderr: String::new(),
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 420,
+            requested_model: Some("gemini-4-neon-low".into()),
+            requested_session_id: None,
+        });
+        assert_eq!(res.disposition, ResultDisposition::VerifiedSuccess);
+        assert_eq!(res.summary, "WORMHOLE-AGY-OK");
+        assert_eq!(res.session_id.as_deref(), Some("conv-9"));
+        assert_eq!(res.usage.as_ref().unwrap().input_tokens, Some(100));
+        assert_eq!(res.usage.as_ref().unwrap().output_tokens, Some(25));
+    }
+
+    #[test]
+    fn agy_exit_zero_with_truncated_or_missing_schema_is_indeterminate_never_success() {
+        let adapter = AntigravityWasmAdapter;
+
+        let truncated = adapter.parse_result(&RawExecutionOutput {
+            task_id: "t2".into(),
+            exit_code: Some(0),
+            stdout: "{\"status\":\"SUCCESS\",\"response\":\"half...".into(),
+            stderr: String::new(),
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 100,
+            requested_model: None,
+            requested_session_id: None,
+        });
+        assert_eq!(
+            truncated.disposition,
+            ResultDisposition::IndeterminateUnverified
+        );
+        assert!(truncated.side_effects_possible);
+
+        let missing_fields = adapter.parse_result(&RawExecutionOutput {
+            task_id: "t3".into(),
+            exit_code: Some(0),
+            stdout: "{\"unexpectedKey\":true}\n".into(),
+            stderr: String::new(),
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 100,
+            requested_model: None,
+            requested_session_id: None,
+        });
+        assert_eq!(
+            missing_fields.disposition,
+            ResultDisposition::IndeterminateUnverified
+        );
+        assert_eq!(
+            missing_fields.compatibility,
+            CompatibilityState::Incompatible
+        );
+    }
+
+    #[test]
+    fn agy_detects_removed_cli_flags_in_compatibility_probe() {
+        let host = MockHost::new().with_executable("agy", true).with_probe(
+            "agy",
+            &["--help"],
+            ProbeCommandResponse {
+                exit_code: Some(0),
+                stdout: "Usage: agy --batch-prompt <text>\n".to_string(),
+                ..Default::default()
+            },
+        );
+        let compat = AntigravityWasmAdapter.probe_compatibility(
+            &host,
+            &CompatibilityProbeContext {
+                detected_version: Some("1.6.0".into()),
+                cli_installed: true,
+                gui_installed: false,
+            },
+        );
+        assert_eq!(compat.state, CompatibilityState::Incompatible);
+        assert!(!compat.autonomous_execution_compatible);
+        assert!(compat.handoff_fallback_available);
+    }
+}

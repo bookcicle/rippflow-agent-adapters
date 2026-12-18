@@ -1,0 +1,14 @@
+[package]
+name = "rippflow-minimal-example-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal community example WASI 0.2 Agent Adapter built using only the public Rippflow SDK"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rippflow-agent-adapter-sdk = { path = "../../sdk" }
+serde_json = "1"

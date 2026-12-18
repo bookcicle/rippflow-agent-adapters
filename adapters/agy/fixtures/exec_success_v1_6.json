@@ -1,0 +1,1 @@
+{"conversation_id":"conv_example_001","status":"SUCCESS","response":"WORMHOLE-AGY-OK","duration_seconds":1.42,"num_turns":1,"model":"gemini-4-neon-low","usage":{"input_tokens":1207,"output_tokens":42,"thinking_tokens":18,"cache_read_tokens":0,"total_tokens":1267},"additiveFutureField":{"nested":true}}

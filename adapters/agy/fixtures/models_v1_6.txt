@@ -1,0 +1,5 @@
+Fetching available models...
+gemini-4-neon-low	Gemini 4 Neon Low
+gemini-4-neon-high	Gemini 4 Neon High
+claude-sonnet-4-6	Claude Sonnet 4.6
+gpt-6.3-astra	GPT-6.3 Astra

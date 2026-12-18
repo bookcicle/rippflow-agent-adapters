@@ -1,0 +1,4 @@
+{"type":"thread.started","thread":{"id":"thread_example_001","model":"gpt-6.3-astra"},"futureMetadata":true}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"WORMHOLE-CODEX-OK"}}
+{"type":"turn.completed","usage":{"input_tokens":4020,"output_tokens":31,"cached_input_tokens":1024}}
