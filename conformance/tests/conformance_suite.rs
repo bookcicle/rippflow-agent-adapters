@@ -144,6 +144,10 @@ fn official_agy_wasm_component_passes_full_conformance_and_drift_regressions() {
                         stdout: include_str!("../../adapters/agy/fixtures/exec_success_v1_6.json")
                             .into(),
                         stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 0,
                         timed_out: false,
                         cancelled: false,
                         duration_ms: 1420,
@@ -295,6 +299,10 @@ fn official_codex_wasm_component_passes_full_conformance_and_jsonrpc_pagination(
                         )
                         .into(),
                         stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 0,
                         timed_out: false,
                         cancelled: false,
                         duration_ms: 5208,
@@ -314,6 +322,10 @@ fn official_codex_wasm_component_passes_full_conformance_and_jsonrpc_pagination(
                         )
                         .into(),
                         stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 0,
                         timed_out: false,
                         cancelled: false,
                         duration_ms: 100,
@@ -381,11 +393,13 @@ fn signature_failure_incompatible_contract_and_digest_mismatch_rejected() {
     // Registry replay protection verified.
     let mut idx = RegistryIndex {
         schema_version: 1,
+        channel: "stable".into(),
         sequence: 2,
         issued_at_ms: 1_000,
         expires_at_ms: 100_000,
         key_id: "test-key-v1".into(),
         adapters: vec![],
+        revoked_releases: vec![],
         signature_algorithm: None,
         signature_base64: None,
     };

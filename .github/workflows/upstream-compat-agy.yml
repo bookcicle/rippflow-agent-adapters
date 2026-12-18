@@ -1,0 +1,171 @@
+name: Upstream Compatibility — Google Antigravity (agy)
+
+# Daily & manually dispatchable compatibility monitoring for official.agy.
+# - Queries the authoritative Google Antigravity CLI release manifest per platform.
+# - Verifies exact SHA-512 checksums before extracting into a disposable directory.
+# - Runs the compiled official.agy WASI 0.2 component against the real downloaded binary
+#   in an isolated disposable HOME/workspace with scrubbed diagnostics.
+# - Explicitly reports unsupported platform combinations and never auto-promotes releases.
+on:
+  schedule:
+    - cron: "45 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recorded-and-synthetic:
+    name: Tier 1 & 2 — Synthetic & Recorded Fixtures (agy)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - name: Run unit, P0-1, and recorded-fixture regressions (agy)
+        run: cargo test -p rippflow-adapter-agy
+      - name: Build official.agy WASI 0.2 component
+        run: cargo build --target wasm32-wasip2 --release --target-dir target -p rippflow-adapter-agy
+      - name: Run Wasmtime conformance & security suite (agy)
+        run: cargo test -p rippflow-adapter-conformance --test conformance_suite official_agy_wasm_component
+
+  real-binary-probe:
+    name: Tier 3 — Real Upstream Antigravity Binary Probe (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            manifest_platform: linux_amd64
+            binary_name: agy
+          - os: macos-latest
+            manifest_platform: darwin_arm64
+            binary_name: agy
+          - os: windows-latest
+            manifest_platform: windows_amd64
+            binary_name: agy.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - name: Discover, verify SHA-512, and stage authoritative Antigravity CLI release
+        id: install_upstream
+        shell: bash
+        env:
+          MANIFEST_PLATFORM: ${{ matrix.manifest_platform }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          set -euo pipefail
+          BASE_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
+          MANIFEST_URL="${BASE_URL}/manifests/${MANIFEST_PLATFORM}.json"
+          STAGE_DIR="$RUNNER_TEMP/agy-upstream-stage"
+          BIN_DIR="$RUNNER_TEMP/agy-upstream-bin"
+          rm -rf "$STAGE_DIR" "$BIN_DIR"
+          mkdir -p "$STAGE_DIR" "$BIN_DIR"
+
+          MANIFEST_FILE="$STAGE_DIR/manifest.json"
+          if ! curl -fsSL --retry 3 --max-time 20 -o "$MANIFEST_FILE" "$MANIFEST_URL"; then
+            echo "FATAL: Failed to fetch authoritative Antigravity release manifest from $MANIFEST_URL" >&2
+            exit 3
+          fi
+
+          python3 - "$MANIFEST_FILE" "$STAGE_DIR" "$BIN_DIR/$BINARY_NAME" <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, json, os, shutil, stat, sys, tarfile, urllib.request
+
+          manifest_file, stage_dir, out_bin = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(manifest_file, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          version = str(data.get("version", "")).strip()
+          url = str(data.get("url", "")).strip()
+          expected_sha512 = str(data.get("sha512", "")).strip().lower()
+          if not version or not url.startswith("https://storage.googleapis.com/antigravity-public/") or len(expected_sha512) != 128:
+              raise SystemExit(f"Invalid or untrusted Antigravity manifest payload: version={version} url={url}")
+
+          payload_path = os.path.join(stage_dir, "payload.tar.gz" if ".tar.gz" in url else "payload.bin")
+          with urllib.request.urlopen(url, timeout=120) as resp, open(payload_path, "wb") as dst:
+              shutil.copyfileobj(resp, dst)
+
+          h = hashlib.sha512()
+          with open(payload_path, "rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  h.update(chunk)
+          actual_sha512 = h.hexdigest().lower()
+          if actual_sha512 != expected_sha512:
+              raise SystemExit(f"SECURITY HALT: SHA-512 mismatch! expected={expected_sha512} actual={actual_sha512}")
+
+          if payload_path.endswith(".tar.gz"):
+              with tarfile.open(payload_path, "r:gz") as tf:
+                  member = None
+                  for m in tf.getmembers():
+                      if m.isfile() and os.path.basename(m.name) in ("antigravity", "agy"):
+                          member = m
+                          break
+                  if member is None:
+                      raise SystemExit("Archive did not contain expected antigravity/agy executable")
+                  src = tf.extractfile(member)
+                  assert src is not None
+                  with open(out_bin, "wb") as dst:
+                      shutil.copyfileobj(src, dst)
+          else:
+              shutil.copy2(payload_path, out_bin)
+
+          st = os.stat(out_bin)
+          os.chmod(out_bin, st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+          print(f"latest_version={version}")
+          print(f"bin_dir={os.path.dirname(out_bin)}")
+          print(f"integrity_note=google-manifest-sha512-verified:{expected_sha512[:24]}")
+          PY
+
+      - name: Build official.agy WASI 0.2 component
+        run: cargo build --target wasm32-wasip2 --release --target-dir target -p rippflow-adapter-agy
+
+      - name: Run WASI 0.2 real-binary probe in isolated disposable environment
+        id: probe
+        shell: bash
+        env:
+          BIN_DIR: ${{ steps.install_upstream.outputs.bin_dir }}
+          LATEST_VER: ${{ steps.install_upstream.outputs.latest_version }}
+          INTEGRITY_NOTE: ${{ steps.install_upstream.outputs.integrity_note }}
+        run: |
+          set +e
+          cargo run -p rippflow-adapter-conformance --target-dir target -- \
+            probe-real-binary \
+            adapters/agy/adapter.toml \
+            target/wasm32-wasip2/release/rippflow_adapter_agy.wasm \
+            --binary-dir "$BIN_DIR" \
+            --latest-upstream "$LATEST_VER" \
+            --artifact-integrity "$INTEGRITY_NOTE" \
+            --report-out "agy-real-binary-report-${{ matrix.os }}.json"
+          RC=$?
+          set -e
+          echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Google Antigravity Real-Binary Probe (${{ matrix.os }} / ${{ matrix.manifest_platform }})"
+            echo "- Latest stable upstream: \`$LATEST_VER\`"
+            echo "- Integrity verification: \`$INTEGRITY_NOTE\`"
+            echo "- Probe exit code: \`$RC\` (0=compatible, 2=upstream_drift_detected, 3=infrastructure_error)"
+            echo "- Auto-promotion permitted: \`false\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RC" -eq 2 ]; then
+            echo "::error::Upstream compatibility DRIFT detected for official.agy on ${{ matrix.os }} (exit 2). Do not auto-promote; inspect uploaded report."
+            exit 2
+          elif [ "$RC" -ne 0 ]; then
+            echo "::error::Infrastructure failure during real-binary probe for official.agy on ${{ matrix.os }} (exit $RC)."
+            exit "$RC"
+          fi
+
+      - name: Upload scrubbed compatibility report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-upstream-compat-${{ matrix.os }}
+          path: agy-real-binary-report-${{ matrix.os }}.json
+          if-no-files-found: warn

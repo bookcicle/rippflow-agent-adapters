@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "rippflow-adapter-agy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rippflow-agent-adapter-sdk",
  "serde",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "rippflow-adapter-codex"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rippflow-agent-adapter-sdk",
  "serde",
@@ -1195,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "rippflow-adapter-conformance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "rippflow-adapter-registry",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "rippflow-adapter-registry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "rippflow-agent-adapter-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "semver",
  "serde",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "rippflow-minimal-example-adapter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rippflow-agent-adapter-sdk",
  "serde_json",

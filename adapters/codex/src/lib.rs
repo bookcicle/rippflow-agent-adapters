@@ -18,21 +18,22 @@
 //!   yields `ResultDisposition::IndeterminateUnverified` (never false `VerifiedSuccess`).
 
 use rippflow_agent_adapter_sdk::helpers::{
-    evaluate_version_compatibility, extract_semver_token, is_safe_session_id,
-    normalize_explicit_model, parse_top_level_toml_string, scrub_secrets, strip_ansi_and_spinners,
-    truncate_chars,
+    evaluate_version_compatibility, extract_semver_token, has_truncation_marker,
+    is_safe_session_id, models_match, normalize_explicit_model, parse_top_level_toml_string,
+    scrub_secrets, strip_ansi_and_spinners, truncate_chars,
 };
 use rippflow_agent_adapter_sdk::{
     export_agent_adapter, AdapterError, AdapterErrorKind, AdapterMetadata, AgentAdapter,
     AuthMethodKind, AuthReport, AuthenticationStatus, CancellationPolicy, CapabilityReport,
     CompatibilityProbeContext, CompatibilityReport, CompatibilityState, ExecutionMode,
     ExecutionPlan, ExecutionRequest, ExecutionSandboxMode, FollowupRequest, HostApi,
-    HttpProbeRequest, InferenceLocality, InstallationReport, InstallationStatus, IntegrationKind,
-    LogLevel, ModelAvailabilityStatus, ModelDescriptor, ModelDiscoveryContext,
-    ModelDiscoveryEvidence, ModelDiscoveryOutput, ModelDiscoveryStatus, ModelSelectionSupport,
-    OptionalCapability, OutputFormat, ParsedExecutionResult, ProbeCommandRequest, ProgressChunk,
-    ProgressEvent, RawExecutionOutput, ResultDisposition, ResumeRequest, SessionDescriptor,
-    SessionDiscoveryContext, TokenUsage, VersionReport, WorkingDirPolicy, ADAPTER_CONTRACT_VERSION,
+    HttpProbeRequest, InferenceLocality, InstallMetadata, InstallationReport, InstallationStatus,
+    IntegrationKind, LogLevel, MatchedTerminalCommand, ModelAvailabilityStatus, ModelDescriptor,
+    ModelDiscoveryContext, ModelDiscoveryEvidence, ModelDiscoveryOutput, ModelDiscoveryStatus,
+    ModelSelectionSupport, OptionalCapability, OutputFormat, ParsedExecutionResult,
+    ParsedTranscript, ProbeCommandRequest, ProgressChunk, ProgressEvent, RawExecutionOutput,
+    ResultDisposition, ResumeRequest, SessionDescriptor, SessionDiscoveryContext, TerminalProfile,
+    TokenUsage, UiBranding, VersionReport, WorkingDirPolicy, ADAPTER_CONTRACT_VERSION,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -40,7 +41,7 @@ use std::collections::HashSet;
 pub const ADAPTER_ID: &str = "official.codex";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_UPSTREAM_RANGE: &str = ">=0.100.0, <2.0.0";
-pub const TESTED_UPSTREAM_VERSIONS: &[&str] = &["0.172.0"];
+pub const TESTED_UPSTREAM_VERSIONS: &[&str] = &["0.170.0", "0.172.0"];
 
 const MAX_CODEX_MODEL_PAGES: usize = 20;
 const MAX_CODEX_MODELS: usize = 500;
@@ -179,6 +180,7 @@ impl CodexWasmAdapter {
     }
 
     /// Fallback ONLY when API-key authentication is active. Host injects `OPENAI_API_KEY`.
+    #[allow(clippy::type_complexity)]
     fn probe_openai_api_models(
         host: &dyn HostApi,
     ) -> Result<
@@ -577,22 +579,428 @@ fn extract_codex_stream_error(events: &[Value]) -> Option<String> {
     None
 }
 
-fn has_recognized_codex_completion_evidence(events: &[Value]) -> bool {
-    events.iter().any(|ev| {
-        let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
-        match ty {
-            "turn.completed" => true,
-            "item.completed" => ev
-                .get("item")
-                .and_then(|i| i.get("type"))
-                .and_then(Value::as_str)
-                .is_some_and(|t| t == "agent_message" || t == "message"),
-            _ => ev
-                .get("result")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty()),
+/// Protocol-aware execution state machine for OpenAI Codex `codex exec --json` NDJSON streams.
+///
+/// Explicitly distinguishes execution start, progress, intermediate agent messages, tool calls,
+/// tool completions, final response, definitive terminal success (`turn.completed` with zero
+/// dangling turns and zero contradictions), terminal failure, cancellation, timeout, and
+/// indeterminate outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexExecutionPhase {
+    NotStarted,
+    ExecutionStarted,
+    Progress,
+    IntermediateMessage,
+    ToolCall,
+    ToolCompleted,
+    FinalResponse,
+    TerminalSuccess,
+    TerminalFailure,
+    Cancelled,
+    TimedOut,
+    Indeterminate,
+}
+
+impl CodexExecutionPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::ExecutionStarted => "execution_started",
+            Self::Progress => "progress",
+            Self::IntermediateMessage => "intermediate_message",
+            Self::ToolCall => "tool_call",
+            Self::ToolCompleted => "tool_completed",
+            Self::FinalResponse => "final_response",
+            Self::TerminalSuccess => "terminal_success",
+            Self::TerminalFailure => "terminal_failure",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::Indeterminate => "indeterminate",
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CodexStreamAnalysis {
+    phase: CodexExecutionPhase,
+    events: Vec<Value>,
+    malformed_lines: usize,
+    preamble_noise_lines: usize,
+    open_turns: usize,
+    turn_completed_count: usize,
+    saw_failure: bool,
+    contradictory_terminal: bool,
+    first_error: Option<String>,
+    unknown_event_types: Vec<String>,
+}
+
+fn is_codex_tool_item_type(item_type: &str) -> bool {
+    matches!(
+        item_type,
+        "command_execution"
+            | "mcp_tool_call"
+            | "file_change"
+            | "web_search"
+            | "tool_call"
+            | "tool_use"
+            | "function_call"
+    )
+}
+
+fn extract_event_error_message(ev: &Value) -> String {
+    let raw = ev
+        .get("message")
+        .or_else(|| ev.pointer("/error/message"))
+        .or_else(|| ev.get("error"))
+        .or_else(|| ev.pointer("/item/message"))
+        .or_else(|| ev.pointer("/item/error/message"))
+        .or_else(|| ev.pointer("/item/error"))
+        .and_then(|v| {
+            v.as_str()
+                .map(ToString::to_string)
+                .or_else(|| v.is_object().then(|| v.to_string()))
+        })
+        .unwrap_or_else(|| "Codex stream reported execution failure".to_string());
+    scrub_secrets(&raw)
+}
+
+fn analyze_codex_ndjson_stream(clean_out: &str) -> CodexStreamAnalysis {
+    let mut analysis = CodexStreamAnalysis {
+        phase: CodexExecutionPhase::NotStarted,
+        events: Vec::new(),
+        malformed_lines: 0,
+        preamble_noise_lines: 0,
+        open_turns: 0,
+        turn_completed_count: 0,
+        saw_failure: false,
+        contradictory_terminal: false,
+        first_error: None,
+        unknown_event_types: Vec::new(),
+    };
+
+    for line in clean_out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) if v.is_object() => {
+                let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+                match ty {
+                    "thread.started" => {
+                        if analysis.phase == CodexExecutionPhase::NotStarted {
+                            analysis.phase = CodexExecutionPhase::ExecutionStarted;
+                        }
+                    }
+                    "turn.started" => {
+                        analysis.open_turns += 1;
+                        if !analysis.contradictory_terminal {
+                            analysis.phase = CodexExecutionPhase::Progress;
+                        }
+                    }
+                    "item.started" | "item.updated" => {
+                        let item_ty = v
+                            .pointer("/item/type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if is_codex_tool_item_type(item_ty) {
+                            analysis.phase = CodexExecutionPhase::ToolCall;
+                        } else if analysis.phase == CodexExecutionPhase::NotStarted {
+                            analysis.phase = CodexExecutionPhase::Progress;
+                        }
+                    }
+                    "item.completed" => {
+                        let item_ty = v
+                            .pointer("/item/type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let item_status = v
+                            .pointer("/item/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if item_ty == "error" || item_status.eq_ignore_ascii_case("failed") {
+                            analysis.saw_failure = true;
+                            if analysis.first_error.is_none() {
+                                analysis.first_error = Some(extract_event_error_message(&v));
+                            }
+                            if analysis.turn_completed_count > 0 {
+                                analysis.contradictory_terminal = true;
+                                analysis.phase = CodexExecutionPhase::Indeterminate;
+                            } else {
+                                analysis.phase = CodexExecutionPhase::TerminalFailure;
+                            }
+                        } else if item_ty == "agent_message" || item_ty == "message" {
+                            // Intermediate or pre-terminal message ONLY — NEVER terminal success!
+                            if !analysis.contradictory_terminal {
+                                analysis.phase = CodexExecutionPhase::IntermediateMessage;
+                            }
+                        } else if is_codex_tool_item_type(item_ty) {
+                            if !analysis.contradictory_terminal {
+                                analysis.phase = CodexExecutionPhase::ToolCompleted;
+                            }
+                        } else if analysis.phase == CodexExecutionPhase::NotStarted {
+                            analysis.phase = CodexExecutionPhase::Progress;
+                        }
+                    }
+                    "turn.completed" => {
+                        analysis.turn_completed_count += 1;
+                        analysis.open_turns = analysis.open_turns.saturating_sub(1);
+                        if analysis.saw_failure {
+                            analysis.contradictory_terminal = true;
+                            analysis.phase = CodexExecutionPhase::Indeterminate;
+                        } else {
+                            analysis.phase = CodexExecutionPhase::FinalResponse;
+                        }
+                    }
+                    "turn.failed" | "error" => {
+                        analysis.saw_failure = true;
+                        analysis.open_turns = analysis.open_turns.saturating_sub(1);
+                        if analysis.first_error.is_none() {
+                            analysis.first_error = Some(extract_event_error_message(&v));
+                        }
+                        if analysis.turn_completed_count > 0 {
+                            analysis.contradictory_terminal = true;
+                            analysis.phase = CodexExecutionPhase::Indeterminate;
+                        } else {
+                            analysis.phase = CodexExecutionPhase::TerminalFailure;
+                        }
+                    }
+                    other => {
+                        // Tolerate additive unknown telemetry/protocol events without treating
+                        // arbitrary fields like `result` as terminal completion evidence.
+                        if !other.is_empty()
+                            && analysis.unknown_event_types.len() < 16
+                            && !analysis.unknown_event_types.iter().any(|x| x == other)
+                        {
+                            analysis.unknown_event_types.push(other.to_string());
+                        }
+                    }
+                }
+                analysis.events.push(v);
+            }
+            _ => {
+                // Any broken JSON object/array line OR any non-JSON trailing line after JSON
+                // events have started indicates stream corruption/truncation.
+                if trimmed.starts_with('{')
+                    || trimmed.starts_with('[')
+                    || !analysis.events.is_empty()
+                {
+                    analysis.malformed_lines += 1;
+                } else {
+                    analysis.preamble_noise_lines += 1;
+                }
+            }
+        }
+    }
+
+    analysis
+}
+
+const CODEX_EXCLUDED_SUBCOMMANDS: &[&str] = &[
+    "login",
+    "logout",
+    "mcp",
+    "plugin",
+    "doctor",
+    "completion",
+    "update",
+    "debug",
+    "apply",
+    "sandbox",
+    "migrate-rollouts",
+    "migrate-nfs-db",
+    "agents",
+    "app",
+];
+
+fn normalize_binary_stem(token: &str) -> String {
+    let base = token
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token)
+        .trim_matches('"')
+        .trim_matches('\'');
+    let lower = base.to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower)
+        .to_string()
+}
+
+fn looks_like_codex_exec_plaintext_transcript(lines: &[String]) -> bool {
+    let mut saw_banner = false;
+    let mut saw_meta = false;
+    for line in lines.iter().take(30) {
+        let t = line.trim();
+        if t.starts_with("OpenAI Codex ") {
+            saw_banner = true;
+        } else if t.starts_with("workdir:") || t.starts_with("session id:") {
+            saw_meta = true;
+        }
+    }
+    saw_banner || saw_meta
+}
+
+fn parse_codex_exec_plaintext_transcript(lines: &[String]) -> ParsedTranscript {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CodexSection {
+        Header,
+        UserPrompt,
+        Thinking,
+        Working,
+        Answer,
+        TokensUsed,
+    }
+    let mut section = CodexSection::Header;
+    let mut saw_codex_answer = false;
+    let mut thinking_parts = Vec::new();
+    let mut answer_lines = Vec::new();
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("user") && matches!(section, CodexSection::Header) {
+            section = CodexSection::UserPrompt;
+            thinking_parts.push(line.clone());
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("thinking") {
+            section = CodexSection::Thinking;
+            thinking_parts.push(line.clone());
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("exec")
+            || trimmed.eq_ignore_ascii_case("file update")
+            || trimmed.eq_ignore_ascii_case("apply_patch")
+            || trimmed.starts_with("mcp startup:")
+        {
+            section = CodexSection::Working;
+            thinking_parts.push(line.clone());
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("codex") {
+            section = CodexSection::Answer;
+            saw_codex_answer = true;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("tokens used") {
+            section = CodexSection::TokensUsed;
+            thinking_parts.push(line.clone());
+            continue;
+        }
+        match section {
+            CodexSection::Answer => answer_lines.push(line.clone()),
+            CodexSection::TokensUsed => {
+                thinking_parts.push(line.clone());
+                if !trimmed.is_empty()
+                    && !trimmed.chars().all(|c| c.is_ascii_digit() || c == ',')
+                    && !saw_codex_answer
+                {
+                    section = CodexSection::Answer;
+                    answer_lines.push(line.clone());
+                }
+            }
+            CodexSection::Header
+            | CodexSection::UserPrompt
+            | CodexSection::Thinking
+            | CodexSection::Working => {
+                thinking_parts.push(line.clone());
+            }
+        }
+    }
+
+    let thinking = (!thinking_parts.is_empty())
+        .then(|| thinking_parts.join("\n").trim().to_string())
+        .filter(|s| !s.is_empty());
+    ParsedTranscript {
+        thinking,
+        answer_lines,
+    }
+}
+
+fn parse_codex_ndjson_transcript(lines: &[String]) -> Option<ParsedTranscript> {
+    let mut saw_codex_json = false;
+    let mut thinking_parts = Vec::new();
+    let mut answer_lines = Vec::new();
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                let ty = val.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(
+                    ty,
+                    "thread.started"
+                        | "turn.started"
+                        | "turn.completed"
+                        | "turn.failed"
+                        | "item.started"
+                        | "item.updated"
+                        | "item.completed"
+                ) {
+                    saw_codex_json = true;
+                    if let Some(item) = val.get("item") {
+                        let item_ty = item.get("type").and_then(Value::as_str).unwrap_or("");
+                        if matches!(item_ty, "reasoning" | "thinking" | "thought") {
+                            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                                thinking_parts.push(text.to_string());
+                            }
+                        } else if item_ty == "command_execution" {
+                            let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");
+                            let out = item
+                                .get("aggregated_output")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let mut summary = format!("$ {cmd}");
+                            if !out.trim().is_empty() {
+                                summary.push('\n');
+                                summary.push_str(out.trim());
+                            }
+                            thinking_parts.push(summary);
+                        } else if matches!(item_ty, "agent_message" | "message") {
+                            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                                answer_lines.push(text.to_string());
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        answer_lines.push(line.clone());
+    }
+
+    if !saw_codex_json {
+        return None;
+    }
+    let thinking = (!thinking_parts.is_empty())
+        .then(|| thinking_parts.join("\n").trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some(ParsedTranscript {
+        thinking,
+        answer_lines,
     })
+}
+
+fn extract_hex_or_token_after_prefix(text: &str, prefixes: &[&str]) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    for prefix in prefixes {
+        let mut search_from = 0usize;
+        while let Some(pos) = lower[search_from..].find(prefix) {
+            let start = search_from + pos + prefix.len();
+            let rest = text[start..].trim_start();
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .collect();
+            if token.len() >= 8 && is_safe_session_id(&token) {
+                return Some(token);
+            }
+            search_from = start;
+        }
+    }
+    None
 }
 
 impl AgentAdapter for CodexWasmAdapter {
@@ -628,6 +1036,9 @@ impl AgentAdapter for CodexWasmAdapter {
                 OptionalCapability::FollowupMessages,
                 OptionalCapability::Cancellation,
                 OptionalCapability::HealthCheck,
+                OptionalCapability::TerminalIntegration,
+                OptionalCapability::TranscriptParsing,
+                OptionalCapability::SessionDelete,
             ],
             declared_executables: vec!["codex".to_string()],
             declared_app_bundles: vec![],
@@ -1222,14 +1633,32 @@ impl AgentAdapter for CodexWasmAdapter {
             "resume".to_string(),
             "--json".to_string(),
             "--skip-git-repo-check".to_string(),
+            "-c".to_string(),
+            format!(
+                "sandbox_mode=\"{}\"",
+                if req.allow_workspace_write {
+                    "workspace-write"
+                } else {
+                    "read-only"
+                }
+            ),
+            "-c".to_string(),
+            format!(
+                "sandbox_workspace_write.network_access={}",
+                if req.allow_network_access {
+                    "true"
+                } else {
+                    "false"
+                }
+            ),
         ];
         if let Some(ref m) = requested_model {
             args.push("--model".to_string());
             args.push(m.clone());
         }
         args.push(req.session_id.clone());
-        if let Some(ref p) = req.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-            args.push((*p).to_string());
+        if let Some(p) = req.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+            args.push(p.to_string());
         }
         Ok(ExecutionPlan {
             executable_alias: "codex".to_string(),
@@ -1357,32 +1786,81 @@ impl AgentAdapter for CodexWasmAdapter {
             };
         }
 
-        let mut events_json = Vec::new();
-        let mut malformed_lines = 0usize;
-        for line in clean_out.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Value>(trimmed) {
-                Ok(v) if v.is_object() => events_json.push(v),
-                _ => malformed_lines += 1,
-            }
+        let analysis = analyze_codex_ndjson_stream(&clean_out);
+        let events_json = &analysis.events;
+        let confirmed_model = extract_codex_confirmed_model(events_json);
+        let session_id = extract_codex_session_id(events_json);
+        let usage = Some(extract_codex_usage(events_json, raw.duration_ms));
+        let stream_error = analysis
+            .first_error
+            .clone()
+            .or_else(|| extract_codex_stream_error(events_json));
+        let truncated = raw.stdout_truncated || has_truncation_marker(&clean_out);
+
+        // 1. Contradictory terminal events (e.g., `turn.completed` AND `turn.failed`/error)
+        // MUST fail closed to IndeterminateUnverified — side effects may have occurred.
+        if analysis.contradictory_terminal {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: CompatibilityState::Degraded,
+                summary:
+                    "Codex NDJSON stream contained contradictory terminal events (`turn.completed` and failure); outcome is indeterminate."
+                        .to_string(),
+                confirmed_model,
+                session_id,
+                output_json: Some(
+                    json!({
+                        "indeterminate": true,
+                        "phase": analysis.phase.as_str(),
+                        "exitCode": raw.exit_code,
+                        "turnCompletedCount": analysis.turn_completed_count,
+                        "contradictoryTerminal": true,
+                        "events": events_json,
+                        "stdoutSample": truncate_chars(&clean_out, 4096),
+                        "stderrSample": truncate_chars(&clean_err, 2048),
+                    })
+                    .to_string(),
+                ),
+                usage,
+                error_code: Some("contradictory_terminal_events".to_string()),
+                error_message: Some(
+                    stream_error.unwrap_or_else(|| {
+                        "Codex emitted both `turn.completed` and a failure/error event in the same execution."
+                            .to_string()
+                    }),
+                ),
+                diagnostics: vec![format!(
+                    "phase={} turn_completed_count={} events={}",
+                    analysis.phase.as_str(),
+                    analysis.turn_completed_count,
+                    events_json.len()
+                )],
+                recovery_guidance: Some(
+                    "Do not auto-retry side-effecting work. Inspect workspace changes and reconcile the Codex session state before continuing."
+                        .to_string(),
+                ),
+                side_effects_possible: true,
+            };
         }
 
-        let confirmed_model = extract_codex_confirmed_model(&events_json);
-        let session_id = extract_codex_session_id(&events_json);
-        let usage = Some(extract_codex_usage(&events_json, raw.duration_ms));
-        let stream_error = extract_codex_stream_error(&events_json);
-
-        // Non-zero exit or explicit NDJSON stream error -> VerifiedFailure.
-        if raw.exit_code != Some(0) || stream_error.is_some() {
+        // 2. Non-zero exit or unambiguous explicit NDJSON stream error -> VerifiedFailure.
+        if raw.exit_code != Some(0) || analysis.saw_failure || stream_error.is_some() {
             let err_msg = stream_error
                 .clone()
                 .or_else(|| {
                     (!clean_err.trim().is_empty()).then(|| truncate_chars(&clean_err, 2000))
                 })
                 .unwrap_or_else(|| format!("Codex CLI exited with status {:?}", raw.exit_code));
+            let mut diagnostics = Vec::new();
+            if !clean_err.trim().is_empty() {
+                diagnostics.push(truncate_chars(&clean_err, 1024));
+            }
+            if truncated {
+                diagnostics.push(format!(
+                    "stdout_truncated=true stdout_total_bytes={}",
+                    raw.stdout_total_bytes
+                ));
+            }
             return ParsedExecutionResult {
                 disposition: ResultDisposition::VerifiedFailure,
                 compatibility: CompatibilityState::Verified,
@@ -1393,6 +1871,7 @@ impl AgentAdapter for CodexWasmAdapter {
                 session_id,
                 output_json: Some(
                     json!({
+                        "phase": CodexExecutionPhase::TerminalFailure.as_str(),
                         "events": events_json,
                         "stdout": truncate_chars(&clean_out, 16384),
                         "stderr": truncate_chars(&clean_err, 4096),
@@ -1403,32 +1882,138 @@ impl AgentAdapter for CodexWasmAdapter {
                 usage,
                 error_code: Some("upstream_execution_failed".to_string()),
                 error_message: Some(err_msg),
-                diagnostics: if clean_err.trim().is_empty() {
-                    vec![]
-                } else {
-                    vec![truncate_chars(&clean_err, 1024)]
-                },
+                diagnostics,
                 recovery_guidance: None,
                 side_effects_possible: true,
             };
         }
 
-        // P0: Exit code 0 MUST contain recognized NDJSON completion evidence!
-        if events_json.is_empty() || !has_recognized_codex_completion_evidence(&events_json) {
+        // 3. Output truncation on exit 0 makes terminal evidence unreliable -> IndeterminateUnverified.
+        if truncated {
             return ParsedExecutionResult {
                 disposition: ResultDisposition::IndeterminateUnverified,
-                compatibility: CompatibilityState::Incompatible,
+                compatibility: CompatibilityState::Degraded,
                 summary:
-                    "Codex CLI exited 0 without recognized NDJSON completion evidence; outcome is unverified."
+                    "Codex CLI output was truncated before full terminal verification; outcome is indeterminate."
                         .to_string(),
                 confirmed_model,
                 session_id,
                 output_json: Some(
                     json!({
                         "indeterminate": true,
+                        "phase": CodexExecutionPhase::Indeterminate.as_str(),
+                        "exitCode": 0,
+                        "stdoutTruncated": true,
+                        "stdoutTotalBytes": raw.stdout_total_bytes,
+                        "parsedEventCount": events_json.len(),
+                        "stdoutSample": truncate_chars(&clean_out, 4096),
+                    })
+                    .to_string(),
+                ),
+                usage,
+                error_code: Some("output_truncated".to_string()),
+                error_message: Some(
+                    "Codex stdout exceeded host capture limits or contained a truncation marker; terminal events cannot be reliably verified."
+                        .to_string(),
+                ),
+                diagnostics: vec![format!(
+                    "stdout_truncated=true stdout_total_bytes={} parsed_events={}",
+                    raw.stdout_total_bytes,
+                    events_json.len()
+                )],
+                recovery_guidance: Some(
+                    "Do not auto-retry side-effecting work. Inspect workspace changes and reduce output verbosity before re-running."
+                        .to_string(),
+                ),
+                side_effects_possible: true,
+            };
+        }
+
+        // 4. Malformed/partial JSON lines in the NDJSON stream -> IndeterminateUnverified.
+        if analysis.malformed_lines > 0 {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: CompatibilityState::Incompatible,
+                summary:
+                    "Codex CLI NDJSON stream contained malformed or partial JSON lines; outcome is indeterminate."
+                        .to_string(),
+                confirmed_model,
+                session_id,
+                output_json: Some(
+                    json!({
+                        "indeterminate": true,
+                        "phase": CodexExecutionPhase::Indeterminate.as_str(),
                         "exitCode": 0,
                         "parsedEventCount": events_json.len(),
-                        "malformedLines": malformed_lines,
+                        "malformedLines": analysis.malformed_lines,
+                        "stdoutSample": truncate_chars(&clean_out, 4096),
+                    })
+                    .to_string(),
+                ),
+                usage,
+                error_code: Some("malformed_stream_output".to_string()),
+                error_message: Some(format!(
+                    "Codex NDJSON stream had {} malformed or partial JSON line(s).",
+                    analysis.malformed_lines
+                )),
+                diagnostics: vec![
+                    format!(
+                        "phase={} parsed_events={} malformed_lines={}",
+                        analysis.phase.as_str(),
+                        events_json.len(),
+                        analysis.malformed_lines
+                    ),
+                    format!("stdout_preview: {}", truncate_chars(clean_out.trim(), 512)),
+                ],
+                recovery_guidance: Some(
+                    "Do not auto-retry side-effecting work. Inspect workspace state and update the Codex adapter if upstream formatting changed."
+                        .to_string(),
+                ),
+                side_effects_possible: true,
+            };
+        }
+
+        // 5. P0-1 Strict Terminal Completion Evidence:
+        // Require at least one definitive `turn.completed` AND zero unclosed `turn.started` turns.
+        // Intermediate `agent_message`, tool calls, or arbitrary `{"result": ...}` are NEVER sufficient.
+        if events_json.is_empty() || analysis.turn_completed_count == 0 || analysis.open_turns > 0 {
+            let compat = if events_json.is_empty()
+                || (analysis.turn_completed_count == 0
+                    && analysis.phase == CodexExecutionPhase::NotStarted)
+            {
+                CompatibilityState::Incompatible
+            } else {
+                CompatibilityState::Degraded
+            };
+            let detail = if analysis.open_turns > 0 {
+                format!(
+                    "Codex stream exited 0 with {} unclosed turn(s) still open (last phase: {}).",
+                    analysis.open_turns,
+                    analysis.phase.as_str()
+                )
+            } else {
+                format!(
+                    "Exit code 0 received without definitive `turn.completed` protocol evidence (last phase: {}).",
+                    analysis.phase.as_str()
+                )
+            };
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: compat,
+                summary:
+                    "Codex CLI exited 0 without definitive `turn.completed` completion evidence; outcome is indeterminate."
+                        .to_string(),
+                confirmed_model,
+                session_id,
+                output_json: Some(
+                    json!({
+                        "indeterminate": true,
+                        "phase": analysis.phase.as_str(),
+                        "exitCode": 0,
+                        "parsedEventCount": events_json.len(),
+                        "turnCompletedCount": analysis.turn_completed_count,
+                        "openTurns": analysis.open_turns,
+                        "unknownEventTypes": analysis.unknown_event_types,
                         "stdoutSample": truncate_chars(&clean_out, 4096),
                         "stderrSample": truncate_chars(&clean_err, 2048),
                     })
@@ -1436,12 +2021,15 @@ impl AgentAdapter for CodexWasmAdapter {
                 ),
                 usage,
                 error_code: Some("unverified_completion_schema".to_string()),
-                error_message: Some(
-                    "Exit code 0 received, but Codex NDJSON stream lacked a valid `item.completed` (`agent_message`) or `turn.completed` event."
-                        .to_string(),
-                ),
+                error_message: Some(detail),
                 diagnostics: vec![
-                    format!("parsed_events={} malformed_lines={}", events_json.len(), malformed_lines),
+                    format!(
+                        "phase={} parsed_events={} turn_completed={} open_turns={}",
+                        analysis.phase.as_str(),
+                        events_json.len(),
+                        analysis.turn_completed_count,
+                        analysis.open_turns
+                    ),
                     format!("stdout_preview: {}", truncate_chars(clean_out.trim(), 512)),
                 ],
                 recovery_guidance: Some(
@@ -1452,35 +2040,107 @@ impl AgentAdapter for CodexWasmAdapter {
             };
         }
 
-        // Refuse silent session substitution when a specific session was requested.
-        if let (Some(req_sid), Some(actual_sid)) =
-            (raw.requested_session_id.as_deref(), session_id.as_deref())
+        // 6. Enforce session continuity when a specific session was requested.
+        if let Some(req_sid) = raw
+            .requested_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            if !req_sid.eq_ignore_ascii_case(actual_sid) {
-                return ParsedExecutionResult {
-                    disposition: ResultDisposition::IndeterminateUnverified,
-                    compatibility: CompatibilityState::Degraded,
-                    summary: format!(
-                        "Codex returned session '{actual_sid}' instead of requested '{req_sid}'; refusing silent session substitution."
-                    ),
-                    confirmed_model,
-                    session_id: session_id.clone(),
-                    output_json: Some(json!({ "events": events_json }).to_string()),
-                    usage,
-                    error_code: Some("session_mismatch".to_string()),
-                    error_message: Some(format!(
-                        "Requested session '{req_sid}', but Codex reported '{actual_sid}'."
-                    )),
-                    diagnostics: vec![],
-                    recovery_guidance: Some(
-                        "Verify Codex session history before continuing.".to_string(),
-                    ),
-                    side_effects_possible: true,
-                };
+            match session_id.as_deref() {
+                None => {
+                    return ParsedExecutionResult {
+                        disposition: ResultDisposition::IndeterminateUnverified,
+                        compatibility: CompatibilityState::Degraded,
+                        summary: format!(
+                            "Codex omitted session confirmation for requested session '{req_sid}'; continuity is unverified."
+                        ),
+                        confirmed_model,
+                        session_id: None,
+                        output_json: Some(json!({ "events": events_json }).to_string()),
+                        usage,
+                        error_code: Some("unverified_session_continuity".to_string()),
+                        error_message: Some(format!(
+                            "Requested session '{req_sid}', but Codex stream did not report a `thread_id`/`session_id`."
+                        )),
+                        diagnostics: vec![],
+                        recovery_guidance: Some(
+                            "Inspect Codex session history before issuing follow-up actions."
+                                .to_string(),
+                        ),
+                        side_effects_possible: true,
+                    };
+                }
+                Some(actual_sid) if !req_sid.eq_ignore_ascii_case(actual_sid) => {
+                    return ParsedExecutionResult {
+                        disposition: ResultDisposition::IndeterminateUnverified,
+                        compatibility: CompatibilityState::Degraded,
+                        summary: format!(
+                            "Codex returned session '{actual_sid}' instead of requested '{req_sid}'; refusing silent session substitution."
+                        ),
+                        confirmed_model,
+                        session_id: session_id.clone(),
+                        output_json: Some(json!({ "events": events_json }).to_string()),
+                        usage,
+                        error_code: Some("session_mismatch".to_string()),
+                        error_message: Some(format!(
+                            "Requested session '{req_sid}', but Codex reported '{actual_sid}'."
+                        )),
+                        diagnostics: vec![],
+                        recovery_guidance: Some(
+                            "Verify Codex session history before continuing.".to_string(),
+                        ),
+                        side_effects_possible: true,
+                    };
+                }
+                _ => {}
             }
         }
 
-        let summary = extract_codex_final_summary(&events_json)
+        // 7. Reject silent model substitution whenever upstream reports a different model than requested.
+        let mut diagnostics = Vec::new();
+        if let Some(req_model) = normalize_explicit_model(raw.requested_model.as_deref()) {
+            match confirmed_model.as_deref() {
+                Some(actual_model) if !models_match(&req_model, actual_model) => {
+                    return ParsedExecutionResult {
+                        disposition: ResultDisposition::IndeterminateUnverified,
+                        compatibility: CompatibilityState::Degraded,
+                        summary: format!(
+                            "Codex reported model '{actual_model}' instead of requested '{req_model}'; refusing silent model substitution."
+                        ),
+                        confirmed_model: confirmed_model.clone(),
+                        session_id,
+                        output_json: Some(json!({ "events": events_json }).to_string()),
+                        usage,
+                        error_code: Some("model_mismatch".to_string()),
+                        error_message: Some(format!(
+                            "Requested model '{req_model}', but Codex reported '{actual_model}'."
+                        )),
+                        diagnostics: vec![],
+                        recovery_guidance: Some(
+                            "Verify model policy and inspect workspace changes before retrying."
+                                .to_string(),
+                        ),
+                        side_effects_possible: true,
+                    };
+                }
+                None => {
+                    diagnostics.push(format!(
+                        "Requested model '{req_model}' was passed via --model; Codex stream omitted explicit model confirmation."
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        if !analysis.unknown_event_types.is_empty() {
+            diagnostics.push(format!(
+                "tolerated_unknown_events={}",
+                analysis.unknown_event_types.join(",")
+            ));
+        }
+
+        let summary = extract_codex_final_summary(events_json)
             .unwrap_or_else(|| "Codex CLI task completed".to_string());
 
         ParsedExecutionResult {
@@ -1491,6 +2151,7 @@ impl AgentAdapter for CodexWasmAdapter {
             session_id,
             output_json: Some(
                 json!({
+                    "phase": CodexExecutionPhase::TerminalSuccess.as_str(),
                     "events": events_json,
                     "stdout": clean_out,
                     "stderr": clean_err,
@@ -1501,7 +2162,7 @@ impl AgentAdapter for CodexWasmAdapter {
             usage,
             error_code: None,
             error_message: None,
-            diagnostics: vec![],
+            diagnostics,
             recovery_guidance: None,
             side_effects_possible: false,
         }
@@ -1517,6 +2178,201 @@ impl AgentAdapter for CodexWasmAdapter {
                 "Host terminates the managed `codex` process cleanly when cancelled.".to_string(),
             ),
         }
+    }
+
+    fn describe_terminal_profile(&self) -> TerminalProfile {
+        TerminalProfile {
+            install: InstallMetadata {
+                display_name: "OpenAI Codex CLI".to_string(),
+                official_url: Some("https://github.com/openai/codex".to_string()),
+                default_install_command: Some("npm install -g @openai/codex".to_string()),
+                install_command_by_os: vec![],
+                ready_detail: Some("Ready for Codex agent sessions".to_string()),
+                missing_detail: Some(
+                    "Optional — install codex to enable Codex agent sessions".to_string(),
+                ),
+            },
+            branding: UiBranding {
+                icon_svg: None,
+                accent_color_hex: Some("#10A37F".to_string()),
+            },
+            match_binaries: vec!["codex".to_string()],
+            match_subcommands: vec![],
+            exclude_subcommands: CODEX_EXCLUDED_SUBCOMMANDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            launch_args: vec![],
+            resume_args: vec!["resume".to_string(), "--last".to_string()],
+            resume_with_id_args: vec!["resume".to_string(), "{session_id}".to_string()],
+            chat_ask_args: vec![
+                "exec".to_string(),
+                "--skip-git-repo-check".to_string(),
+                "{prompt}".to_string(),
+            ],
+            chat_model_args: vec!["-m".to_string(), "{model}".to_string()],
+            chat_model_before_prompt: false,
+            interactive_tui: true,
+            supports_session_delete: true,
+        }
+    }
+
+    fn match_terminal_command(&self, argv: &[String]) -> Option<MatchedTerminalCommand> {
+        let first = argv.first()?;
+        if normalize_binary_stem(first) != "codex" {
+            return None;
+        }
+        let rest = &argv[1..];
+        let mut model: Option<String> = None;
+        let mut session_id: Option<String> = None;
+        let mut positional: Vec<&str> = Vec::new();
+        let mut is_exec = false;
+        let mut is_resume = false;
+        let mut idx = 0usize;
+
+        while idx < rest.len() {
+            let tok = rest[idx].as_str();
+            if matches!(tok, "-h" | "--help" | "-V" | "--version") {
+                return None;
+            }
+            if matches!(tok, "-m" | "--model") {
+                if let Some(val) = rest.get(idx + 1) {
+                    model = Some(val.clone());
+                }
+                idx += 2;
+                continue;
+            }
+            if let Some(val) = tok.strip_prefix("--model=") {
+                if !val.trim().is_empty() {
+                    model = Some(val.trim().to_string());
+                }
+                idx += 1;
+                continue;
+            }
+            if matches!(
+                tok,
+                "-c" | "--config"
+                    | "-C"
+                    | "--cd"
+                    | "-s"
+                    | "--sandbox"
+                    | "-a"
+                    | "--ask-for-approval"
+                    | "-p"
+                    | "--profile"
+                    | "-i"
+                    | "--image"
+                    | "-o"
+                    | "--output-last-message"
+            ) {
+                idx += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            if positional.is_empty() {
+                if CODEX_EXCLUDED_SUBCOMMANDS
+                    .iter()
+                    .any(|sub| sub.eq_ignore_ascii_case(tok))
+                {
+                    return None;
+                }
+                if tok.eq_ignore_ascii_case("exec") {
+                    is_exec = true;
+                    idx += 1;
+                    continue;
+                }
+                if tok.eq_ignore_ascii_case("resume") {
+                    is_resume = true;
+                    idx += 1;
+                    continue;
+                }
+            } else if is_exec && positional.is_empty() && tok.eq_ignore_ascii_case("resume") {
+                is_resume = true;
+                idx += 1;
+                continue;
+            }
+            if is_resume && session_id.is_none() && is_safe_session_id(tok) {
+                session_id = Some(tok.to_string());
+                idx += 1;
+                continue;
+            }
+            positional.push(tok);
+            idx += 1;
+        }
+
+        let prompt_preview = positional
+            .last()
+            .map(|p| truncate_chars(p.trim(), 200))
+            .filter(|s| !s.is_empty());
+
+        Some(MatchedTerminalCommand {
+            is_agent_session: true,
+            is_interactive: !is_exec,
+            model,
+            session_id,
+            prompt_preview,
+        })
+    }
+
+    fn extract_session_id(&self, output_chunk: &str) -> Option<String> {
+        let cleaned = strip_ansi_and_spinners(output_chunk);
+        // Check structured JSON lines first.
+        for line in cleaned.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some(id) = extract_codex_session_id(std::slice::from_ref(&val)) {
+                        if is_safe_session_id(&id) {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+        }
+        extract_hex_or_token_after_prefix(
+            &cleaned,
+            &[
+                "codex resume ",
+                "session id:",
+                "session id=",
+                "session:",
+                "session=",
+            ],
+        )
+    }
+
+    fn parse_transcript(&self, lines: &[String]) -> Option<ParsedTranscript> {
+        if looks_like_codex_exec_plaintext_transcript(lines) {
+            return Some(parse_codex_exec_plaintext_transcript(lines));
+        }
+        parse_codex_ndjson_transcript(lines)
+    }
+
+    fn prepare_session_delete(&self, session_id: &str) -> Result<ExecutionPlan, AdapterError> {
+        let trimmed = session_id.trim();
+        if !is_safe_session_id(trimmed) {
+            return Err(AdapterError::new(
+                AdapterErrorKind::InvalidRequest,
+                "invalid_session_id",
+                "Codex session ID contains disallowed characters.",
+            ));
+        }
+        Ok(ExecutionPlan {
+            executable_alias: "codex".to_string(),
+            args: vec!["delete".to_string(), trimmed.to_string()],
+            stdin_payload: None,
+            working_dir_policy: WorkingDirPolicy::UseSandboxCwd,
+            sandbox_mode: ExecutionSandboxMode::HostDefault,
+            env_overrides: vec![],
+            expected_output_format: OutputFormat::PlainText,
+            requires_structured_completion_evidence: false,
+            requested_model: None,
+            requested_session_id: Some(trimmed.to_string()),
+            launch_summary: format!("Deleting Codex CLI session {trimmed}"),
+        })
     }
 }
 
@@ -1693,13 +2549,14 @@ mod tests {
         let ok = adapter.parse_result(&RawExecutionOutput {
             task_id: "t1".into(),
             exit_code: Some(0),
-            stdout: "{\"type\":\"thread.started\",\"thread\":{\"id\":\"th-1\",\"model\":\"gpt-6.3-astra\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"WORMHOLE-CODEX-OK\"}}\n".into(),
+            stdout: "{\"type\":\"thread.started\",\"thread\":{\"id\":\"th-1\",\"model\":\"gpt-6.3-astra\"}}\n{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"WORMHOLE-CODEX-OK\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}\n".into(),
             stderr: String::new(),
             timed_out: false,
             cancelled: false,
             duration_ms: 500,
             requested_model: Some("gpt-6.3-astra".into()),
             requested_session_id: None,
+            ..Default::default()
         });
         assert_eq!(ok.disposition, ResultDisposition::VerifiedSuccess);
         assert_eq!(ok.summary, "WORMHOLE-CODEX-OK");
@@ -1716,6 +2573,7 @@ mod tests {
             duration_ms: 500,
             requested_model: None,
             requested_session_id: None,
+            ..Default::default()
         });
         assert_eq!(
             drift.disposition,

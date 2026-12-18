@@ -1,8 +1,10 @@
 //! Public standalone WASI 0.2 Component Model conformance & security harness for
-//! `rippflow:agent-adapter@1.0.0`.
+//! `rippflow:agent-adapter@1.1.0`.
 //!
 //! Community developers can run this harness directly against any compiled `.wasm`
 //! adapter component and `adapter.toml` manifest with zero private Rippflow dependencies.
+
+pub mod real_binary;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rippflow_adapter_registry::{sha256_hex, validate_manifest, AdapterManifest};
@@ -13,18 +15,25 @@ use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({
-    path: "../wit/rippflow-agent-adapter-1.0.0.wit",
+    path: "../wit/rippflow-agent-adapter-1.1.0.wit",
     world: "agent-adapter",
 });
 
 pub use exports::rippflow::agent_adapter::adapter as guest_adapter;
+pub use exports::rippflow::agent_adapter::terminal_integration as guest_terminal;
 pub use rippflow::agent_adapter::types as wit;
 
 /// Canonical allowlist of WASI 0.2 and Rippflow host imports permitted for agent adapter components.
 /// Rejects `wasi:http/*` and unknown host namespaces fail-closed before instantiation.
 pub fn is_allowed_adapter_import(import_name: &str) -> bool {
     let name = import_name.trim();
-    if name == "rippflow:agent-adapter/host@1.0.0" || name == "rippflow:agent-adapter/types@1.0.0" {
+    if matches!(
+        name,
+        "rippflow:agent-adapter/host@1.0.0"
+            | "rippflow:agent-adapter/types@1.0.0"
+            | "rippflow:agent-adapter/host@1.1.0"
+            | "rippflow:agent-adapter/types@1.1.0"
+    ) {
         return true;
     }
     const ALLOWED_WASI_PREFIXES: &[&str] = &[
@@ -126,7 +135,7 @@ impl rippflow::agent_adapter::host::Host for ConformanceStoreState {
             operating_system: self.scripted.operating_system.clone(),
             architecture: self.scripted.architecture.clone(),
             rippflow_host_version: self.scripted.host_version.clone(),
-            contract_version: "1.0.0".to_string(),
+            contract_version: "1.1.0".to_string(),
             timestamp_ms: self.scripted.timestamp_ms,
         }
     }
@@ -633,15 +642,26 @@ impl ConformanceAdapter {
         );
         checks.push("discovery_and_health_contract_valid".to_string());
 
-        // 5. P0: Exit code 0 with empty/malformed/truncated stdout MUST NOT yield VerifiedSuccess!
-        for (case_name, bad_stdout) in [
-            ("empty_stdout", ""),
+        // 5. P0-1: Exit code 0 with empty/malformed/truncated/arbitrary stdout MUST NOT yield VerifiedSuccess!
+        for (case_name, bad_stdout, truncated_flag) in [
+            ("empty_stdout", "", false),
             (
                 "truncated_json",
                 "{\"status\":\"SUCCESS\",\"response\":\"trunc",
+                false,
             ),
-            ("plain_noise", "Operation finished maybe?"),
-            ("unknown_schema_json", "{\"v99_unknown\":true}"),
+            ("plain_noise", "Operation finished maybe?", false),
+            ("unknown_schema_json", "{\"v99_unknown\":true}", false),
+            (
+                "arbitrary_result_json",
+                "{\"type\":\"custom.progress\",\"result\":\"step 1\"}",
+                false,
+            ),
+            (
+                "host_truncated_flag",
+                "{\"status\":\"SUCCESS\",\"response\":\"looks ok\"}",
+                true,
+            ),
         ] {
             let parsed = self.invoke(host.clone(), |b, s| {
                 b.rippflow_agent_adapter_adapter()
@@ -652,6 +672,10 @@ impl ConformanceAdapter {
                             exit_code: Some(0),
                             stdout: bad_stdout.to_string(),
                             stderr: String::new(),
+                            stdout_truncated: truncated_flag,
+                            stderr_truncated: false,
+                            stdout_total_bytes: bad_stdout.len() as u64,
+                            stderr_total_bytes: 0,
                             timed_out: false,
                             cancelled: false,
                             duration_ms: 50,
@@ -678,6 +702,10 @@ impl ConformanceAdapter {
                         exit_code: Some(1),
                         stdout: String::new(),
                         stderr: "fatal error".into(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 11,
                         timed_out: false,
                         cancelled: false,
                         duration_ms: 25,
@@ -701,6 +729,10 @@ impl ConformanceAdapter {
                         exit_code: None,
                         stdout: String::new(),
                         stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 0,
                         timed_out: false,
                         cancelled: true,
                         duration_ms: 15,
@@ -724,6 +756,10 @@ impl ConformanceAdapter {
                         exit_code: None,
                         stdout: String::new(),
                         stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        stdout_total_bytes: 0,
+                        stderr_total_bytes: 0,
                         timed_out: true,
                         cancelled: false,
                         duration_ms: 5000,
@@ -738,6 +774,46 @@ impl ConformanceAdapter {
             wit::ResultDisposition::TimedOut
         ));
         checks.push("nonzero_cancel_timeout_dispositions_verified".to_string());
+
+        // 7. Contract 1.1.0 terminal-integration safety checks.
+        let declared_execs = self.manifest.executables.all_executable_aliases();
+        let term_profile = self.invoke(host.clone(), |b, s| {
+            b.rippflow_agent_adapter_terminal_integration()
+                .call_describe_terminal_profile(s)
+                .map_err(|e| anyhow!("describe-terminal-profile trap: {e}"))
+        })?;
+        ensure!(
+            !term_profile.install.display_name.trim().is_empty(),
+            "terminal profile install.display_name must not be empty"
+        );
+        for bin in &term_profile.match_binaries {
+            ensure!(
+                declared_execs.contains(&bin.trim().to_ascii_lowercase()),
+                "terminal profile match_binaries '{}' is not declared in adapter.toml executables",
+                bin
+            );
+        }
+        let unrelated_match = self.invoke(host.clone(), |b, s| {
+            b.rippflow_agent_adapter_terminal_integration()
+                .call_match_terminal_command(s, &["unrelated-binary-xyz".to_string()])
+                .map_err(|e| anyhow!("match-terminal-command trap: {e}"))
+        })?;
+        ensure!(
+            unrelated_match.is_none(),
+            "match-terminal-command must return None for unrelated executables"
+        );
+        if let Some(first_bin) = self.manifest.executables.names.first() {
+            let help_match = self.invoke(host.clone(), |b, s| {
+                b.rippflow_agent_adapter_terminal_integration()
+                    .call_match_terminal_command(s, &[first_bin.clone(), "--help".to_string()])
+                    .map_err(|e| anyhow!("match-terminal-command trap: {e}"))
+            })?;
+            ensure!(
+                help_match.is_none(),
+                "match-terminal-command must ignore `--help` invocations"
+            );
+        }
+        checks.push("terminal_integration_contract_verified".to_string());
 
         // 7. When installed, prepare-execution must ONLY propose a manifest-declared executable!
         let mut installed_host = host;

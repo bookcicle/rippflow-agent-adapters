@@ -5,13 +5,15 @@ use crate::{AgentAdapter, HostApi};
 
 wit_bindgen::generate!({
     world: "agent-adapter",
-    path: "../wit/rippflow-agent-adapter-1.0.0.wit",
+    path: "../wit/rippflow-agent-adapter-1.1.0.wit",
     pub_export_macro: true,
     export_macro_name: "export_wit_adapter",
     default_bindings_module: "rippflow_agent_adapter_sdk::wasm_bindings",
 });
 
 pub use exports::rippflow::agent_adapter::adapter::Guest as WitAdapterGuest;
+pub use exports::rippflow::agent_adapter::terminal_integration as wit_terminal;
+pub use exports::rippflow::agent_adapter::terminal_integration::Guest as WitTerminalIntegrationGuest;
 use rippflow::agent_adapter::host as wit_host;
 pub use rippflow::agent_adapter::types as wit;
 
@@ -231,6 +233,10 @@ impl<A: AgentAdapter + Default> AdapterComponentBridge<A> {
             exit_code: raw.exit_code,
             stdout: raw.stdout,
             stderr: raw.stderr,
+            stdout_truncated: raw.stdout_truncated,
+            stderr_truncated: raw.stderr_truncated,
+            stdout_total_bytes: raw.stdout_total_bytes,
+            stderr_total_bytes: raw.stderr_total_bytes,
             timed_out: raw.timed_out,
             cancelled: raw.cancelled,
             duration_ms: raw.duration_ms,
@@ -318,6 +324,79 @@ impl<A: AgentAdapter + Default> AdapterComponentBridge<A> {
             recovery_actions: h.recovery_actions,
         }
     }
+
+    pub fn describe_terminal_profile() -> wit_terminal::TerminalProfile {
+        let p = A::default().describe_terminal_profile();
+        wit_terminal::TerminalProfile {
+            install: wit_terminal::InstallMetadata {
+                display_name: p.install.display_name,
+                official_url: p.install.official_url,
+                default_install_command: p.install.default_install_command,
+                install_command_by_os: p
+                    .install
+                    .install_command_by_os
+                    .into_iter()
+                    .map(|kv| wit::KeyValue {
+                        key: kv.key,
+                        value: kv.value,
+                    })
+                    .collect(),
+                ready_detail: p.install.ready_detail,
+                missing_detail: p.install.missing_detail,
+            },
+            branding: wit_terminal::UiBranding {
+                icon_svg: p.branding.icon_svg,
+                accent_color_hex: p.branding.accent_color_hex,
+            },
+            match_binaries: p.match_binaries,
+            match_subcommands: p.match_subcommands,
+            exclude_subcommands: p.exclude_subcommands,
+            launch_args: p.launch_args,
+            resume_args: p.resume_args,
+            resume_with_id_args: p.resume_with_id_args,
+            chat_ask_args: p.chat_ask_args,
+            chat_model_args: p.chat_model_args,
+            chat_model_before_prompt: p.chat_model_before_prompt,
+            interactive_tui: p.interactive_tui,
+            supports_session_delete: p.supports_session_delete,
+        }
+    }
+
+    pub fn match_terminal_command(
+        argv: Vec<String>,
+    ) -> Option<wit_terminal::MatchedTerminalCommand> {
+        A::default()
+            .match_terminal_command(&argv)
+            .map(|m| wit_terminal::MatchedTerminalCommand {
+                is_agent_session: m.is_agent_session,
+                is_interactive: m.is_interactive,
+                model: m.model,
+                session_id: m.session_id,
+                prompt_preview: m.prompt_preview,
+            })
+    }
+
+    pub fn extract_session_id(output_chunk: String) -> Option<String> {
+        A::default().extract_session_id(&output_chunk)
+    }
+
+    pub fn parse_transcript(lines: Vec<String>) -> Option<wit_terminal::ParsedTranscript> {
+        A::default()
+            .parse_transcript(&lines)
+            .map(|t| wit_terminal::ParsedTranscript {
+                thinking: t.thinking,
+                answer_lines: t.answer_lines,
+            })
+    }
+
+    pub fn prepare_session_delete(
+        session_id: String,
+    ) -> Result<wit::ExecutionPlan, wit::AdapterError> {
+        A::default()
+            .prepare_session_delete(&session_id)
+            .map(to_wit_execution_plan)
+            .map_err(to_wit_adapter_error)
+    }
 }
 
 fn from_wit_host_error(e: wit::HostError) -> sdk::HostError {
@@ -402,6 +481,11 @@ fn to_wit_optional_capability(c: sdk::OptionalCapability) -> wit::OptionalCapabi
         sdk::OptionalCapability::Cancellation => wit::OptionalCapability::Cancellation,
         sdk::OptionalCapability::GuiHandoffFallback => wit::OptionalCapability::GuiHandoffFallback,
         sdk::OptionalCapability::HealthCheck => wit::OptionalCapability::HealthCheck,
+        sdk::OptionalCapability::TerminalIntegration => {
+            wit::OptionalCapability::TerminalIntegration
+        }
+        sdk::OptionalCapability::TranscriptParsing => wit::OptionalCapability::TranscriptParsing,
+        sdk::OptionalCapability::SessionDelete => wit::OptionalCapability::SessionDelete,
     }
 }
 

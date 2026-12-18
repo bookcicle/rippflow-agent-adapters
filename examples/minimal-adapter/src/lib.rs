@@ -2,19 +2,21 @@
 //! `rippflow-agent-adapter-sdk` and `rippflow:agent-adapter@1.0.0` WIT contract.
 
 use rippflow_agent_adapter_sdk::helpers::{
-    evaluate_version_compatibility, extract_semver_token, normalize_explicit_model, scrub_secrets,
+    evaluate_version_compatibility, extract_semver_token, has_truncation_marker,
+    is_safe_session_id, models_match, normalize_explicit_model, scrub_secrets,
     strip_ansi_and_spinners, truncate_chars,
 };
 use rippflow_agent_adapter_sdk::{
     export_agent_adapter, AdapterError, AdapterErrorKind, AdapterMetadata, AgentAdapter,
     AuthMethodKind, AuthReport, AuthenticationStatus, CapabilityReport, CompatibilityProbeContext,
     CompatibilityReport, CompatibilityState, ExecutionMode, ExecutionPlan, ExecutionRequest,
-    ExecutionSandboxMode, HostApi, InferenceLocality, InstallationReport, InstallationStatus,
-    IntegrationKind, ModelAvailabilityStatus, ModelDescriptor, ModelDiscoveryContext,
-    ModelDiscoveryEvidence, ModelDiscoveryOutput, ModelDiscoveryStatus, ModelSelectionSupport,
-    OptionalCapability, OutputFormat, ParsedExecutionResult, ProbeCommandRequest, ProgressChunk,
-    ProgressEvent, RawExecutionOutput, ResultDisposition, TokenUsage, VersionReport,
-    WorkingDirPolicy, ADAPTER_CONTRACT_VERSION,
+    ExecutionSandboxMode, HostApi, InferenceLocality, InstallMetadata, InstallationReport,
+    InstallationStatus, IntegrationKind, MatchedTerminalCommand, ModelAvailabilityStatus,
+    ModelDescriptor, ModelDiscoveryContext, ModelDiscoveryEvidence, ModelDiscoveryOutput,
+    ModelDiscoveryStatus, ModelSelectionSupport, OptionalCapability, OutputFormat,
+    ParsedExecutionResult, ParsedTranscript, ProbeCommandRequest, ProgressChunk, ProgressEvent,
+    RawExecutionOutput, ResultDisposition, ResumeRequest, TerminalProfile, TokenUsage, UiBranding,
+    VersionReport, WorkingDirPolicy, ADAPTER_CONTRACT_VERSION,
 };
 use serde_json::Value;
 
@@ -45,8 +47,12 @@ impl AgentAdapter for MinimalExampleAdapter {
                 OptionalCapability::AuthenticationDiscovery,
                 OptionalCapability::ModelDiscovery,
                 OptionalCapability::AutonomousExecution,
+                OptionalCapability::SessionResume,
                 OptionalCapability::Cancellation,
                 OptionalCapability::HealthCheck,
+                OptionalCapability::TerminalIntegration,
+                OptionalCapability::TranscriptParsing,
+                OptionalCapability::SessionDelete,
             ],
             declared_executables: vec!["minimal-agent-cli".to_string()],
             declared_app_bundles: vec![],
@@ -334,6 +340,26 @@ impl AgentAdapter for MinimalExampleAdapter {
                 side_effects_possible: true,
             };
         }
+        if raw.stdout_truncated || has_truncation_marker(&clean_out) {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: CompatibilityState::Degraded,
+                summary: "minimal-agent-cli output was truncated; outcome is indeterminate."
+                    .to_string(),
+                confirmed_model: None,
+                session_id: None,
+                output_json: None,
+                usage: Some(TokenUsage {
+                    duration_ms: Some(raw.duration_ms),
+                    ..Default::default()
+                }),
+                error_code: Some("output_truncated".to_string()),
+                error_message: Some("Output truncated".to_string()),
+                diagnostics: vec![],
+                recovery_guidance: Some("Inspect output before retrying.".to_string()),
+                side_effects_possible: true,
+            };
+        }
         let Ok(val) = serde_json::from_str::<Value>(clean_out.trim()) else {
             return ParsedExecutionResult {
                 disposition: ResultDisposition::IndeterminateUnverified,
@@ -354,6 +380,30 @@ impl AgentAdapter for MinimalExampleAdapter {
                 side_effects_possible: true,
             };
         };
+        let status_ok = val
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| s.eq_ignore_ascii_case("ok") || s.eq_ignore_ascii_case("success"))
+            .unwrap_or(true);
+        if !status_ok {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::VerifiedFailure,
+                compatibility: CompatibilityState::Verified,
+                summary: "minimal-agent-cli reported failure status.".to_string(),
+                confirmed_model: None,
+                session_id: None,
+                output_json: Some(val.to_string()),
+                usage: Some(TokenUsage {
+                    duration_ms: Some(raw.duration_ms),
+                    ..Default::default()
+                }),
+                error_code: Some("upstream_execution_failed".to_string()),
+                error_message: Some("Non-success status in JSON response".to_string()),
+                diagnostics: vec![],
+                recovery_guidance: None,
+                side_effects_possible: true,
+            };
+        }
         let Some(resp) = val
             .get("response")
             .and_then(Value::as_str)
@@ -378,15 +428,44 @@ impl AgentAdapter for MinimalExampleAdapter {
                 side_effects_possible: true,
             };
         };
+        let confirmed_model = val
+            .get("model")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let session_id = val
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let (Some(req_m), Some(actual_m)) = (
+            normalize_explicit_model(raw.requested_model.as_deref()),
+            confirmed_model.as_deref(),
+        ) {
+            if !models_match(&req_m, actual_m) {
+                return ParsedExecutionResult {
+                    disposition: ResultDisposition::IndeterminateUnverified,
+                    compatibility: CompatibilityState::Degraded,
+                    summary: "Model mismatch in minimal-agent-cli output.".to_string(),
+                    confirmed_model: confirmed_model.clone(),
+                    session_id,
+                    output_json: Some(val.to_string()),
+                    usage: Some(TokenUsage {
+                        duration_ms: Some(raw.duration_ms),
+                        ..Default::default()
+                    }),
+                    error_code: Some("model_mismatch".to_string()),
+                    error_message: Some(format!("Requested '{req_m}', got '{actual_m}'")),
+                    diagnostics: vec![],
+                    recovery_guidance: None,
+                    side_effects_possible: true,
+                };
+            }
+        }
         ParsedExecutionResult {
             disposition: ResultDisposition::VerifiedSuccess,
             compatibility: CompatibilityState::Verified,
             summary: truncate_chars(resp, 400),
-            confirmed_model: val
-                .get("model")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            session_id: None,
+            confirmed_model,
+            session_id,
             output_json: Some(val.to_string()),
             usage: Some(TokenUsage {
                 duration_ms: Some(raw.duration_ms),
@@ -398,6 +477,189 @@ impl AgentAdapter for MinimalExampleAdapter {
             recovery_guidance: None,
             side_effects_possible: false,
         }
+    }
+
+    fn prepare_resume(
+        &self,
+        _host: &dyn HostApi,
+        req: &ResumeRequest,
+    ) -> Result<ExecutionPlan, AdapterError> {
+        if !is_safe_session_id(&req.session_id) {
+            return Err(AdapterError::new(
+                AdapterErrorKind::InvalidRequest,
+                "invalid_session_id",
+                "Session ID contains disallowed characters.",
+            ));
+        }
+        let mut args = vec![
+            "resume".to_string(),
+            "--json".to_string(),
+            req.session_id.clone(),
+        ];
+        if let Some(p) = req.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+            args.push(p.to_string());
+        }
+        Ok(ExecutionPlan {
+            executable_alias: "minimal-agent-cli".to_string(),
+            args,
+            stdin_payload: None,
+            working_dir_policy: WorkingDirPolicy::UseSandboxCwd,
+            sandbox_mode: ExecutionSandboxMode::HostDefault,
+            env_overrides: vec![],
+            expected_output_format: OutputFormat::JsonDocument,
+            requires_structured_completion_evidence: true,
+            requested_model: normalize_explicit_model(req.requested_model.as_deref()),
+            requested_session_id: Some(req.session_id.clone()),
+            launch_summary: format!("Resuming minimal-agent-cli session {}", req.session_id),
+        })
+    }
+
+    fn describe_terminal_profile(&self) -> TerminalProfile {
+        TerminalProfile {
+            install: InstallMetadata {
+                display_name: "Minimal Example Agent".to_string(),
+                official_url: Some(
+                    "https://github.com/bookcicle/rippflow-agent-adapters".to_string(),
+                ),
+                default_install_command: Some("cargo install minimal-agent-cli".to_string()),
+                install_command_by_os: vec![],
+                ready_detail: Some("Ready for Minimal Example sessions".to_string()),
+                missing_detail: Some(
+                    "Install minimal-agent-cli to use this example adapter".to_string(),
+                ),
+            },
+            branding: UiBranding {
+                icon_svg: None,
+                accent_color_hex: Some("#8B5CF6".to_string()),
+            },
+            match_binaries: vec!["minimal-agent-cli".to_string()],
+            match_subcommands: vec![],
+            exclude_subcommands: vec![
+                "login".to_string(),
+                "models".to_string(),
+                "doctor".to_string(),
+            ],
+            launch_args: vec![],
+            resume_args: vec!["resume".to_string(), "--last".to_string()],
+            resume_with_id_args: vec!["resume".to_string(), "{session_id}".to_string()],
+            chat_ask_args: vec![
+                "run".to_string(),
+                "--json".to_string(),
+                "{prompt}".to_string(),
+            ],
+            chat_model_args: vec!["--model".to_string(), "{model}".to_string()],
+            chat_model_before_prompt: true,
+            interactive_tui: true,
+            supports_session_delete: true,
+        }
+    }
+
+    fn match_terminal_command(&self, argv: &[String]) -> Option<MatchedTerminalCommand> {
+        let first = argv.first()?;
+        let base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+        if !base.eq_ignore_ascii_case("minimal-agent-cli") {
+            return None;
+        }
+        let rest = &argv[1..];
+        let mut model = None;
+        let mut session_id = None;
+        let mut prompt_preview = None;
+        let mut is_interactive = true;
+        let mut i = 0;
+        while i < rest.len() {
+            match rest[i].as_str() {
+                "-h" | "--help" | "--version" | "login" | "models" | "doctor" => return None,
+                "run" => {
+                    is_interactive = false;
+                    i += 1;
+                }
+                "resume" => {
+                    if let Some(id) = rest.get(i + 1) {
+                        if is_safe_session_id(id) {
+                            session_id = Some(id.clone());
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                "--model" => {
+                    model = rest.get(i + 1).cloned();
+                    i += 2;
+                }
+                tok if tok.starts_with('-') => {
+                    i += 1;
+                }
+                tok => {
+                    prompt_preview = Some(truncate_chars(tok, 200));
+                    i += 1;
+                }
+            }
+        }
+        Some(MatchedTerminalCommand {
+            is_agent_session: true,
+            is_interactive,
+            model,
+            session_id,
+            prompt_preview,
+        })
+    }
+
+    fn extract_session_id(&self, output_chunk: &str) -> Option<String> {
+        for line in output_chunk.lines().rev() {
+            if let Some(rest) = line.trim().strip_prefix("MINIMAL_SESSION:") {
+                let id = rest.trim();
+                if is_safe_session_id(id) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_transcript(&self, lines: &[String]) -> Option<ParsedTranscript> {
+        let mut thinking = Vec::new();
+        let mut answer = Vec::new();
+        let mut matched = false;
+        for line in lines {
+            if let Some(t) = line.strip_prefix("THOUGHT:") {
+                matched = true;
+                thinking.push(t.trim().to_string());
+            } else if let Some(a) = line.strip_prefix("ANSWER:") {
+                matched = true;
+                answer.push(a.trim().to_string());
+            }
+        }
+        if !matched {
+            return None;
+        }
+        Some(ParsedTranscript {
+            thinking: (!thinking.is_empty()).then(|| thinking.join("\n")),
+            answer_lines: answer,
+        })
+    }
+
+    fn prepare_session_delete(&self, session_id: &str) -> Result<ExecutionPlan, AdapterError> {
+        if !is_safe_session_id(session_id) {
+            return Err(AdapterError::new(
+                AdapterErrorKind::InvalidRequest,
+                "invalid_session_id",
+                "Invalid session ID",
+            ));
+        }
+        Ok(ExecutionPlan {
+            executable_alias: "minimal-agent-cli".to_string(),
+            args: vec!["delete".to_string(), session_id.to_string()],
+            stdin_payload: None,
+            working_dir_policy: WorkingDirPolicy::UseSandboxCwd,
+            sandbox_mode: ExecutionSandboxMode::HostDefault,
+            env_overrides: vec![],
+            expected_output_format: OutputFormat::PlainText,
+            requires_structured_completion_evidence: false,
+            requested_model: None,
+            requested_session_id: Some(session_id.to_string()),
+            launch_summary: format!("Deleting minimal-agent-cli session {session_id}"),
+        })
     }
 }
 

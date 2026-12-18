@@ -1,0 +1,119 @@
+name: Release Official Agent Adapter (Protected Signing)
+
+# Least-privilege manual release workflow for official WASI 0.2 agent adapters.
+# - Never runs on pull requests or daily compatibility checks.
+# - Requires the protected `adapter-release-signing` GitHub Environment for Ed25519 signing keys.
+# - Verifies conformance, signs adapter.toml & channel-specific index.json, emits build provenance
+#   attestation, and stages immutable artifacts for CDN/registry publication.
+on:
+  workflow_dispatch:
+    inputs:
+      adapter:
+        description: "Official adapter to build and sign"
+        type: choice
+        required: true
+        options:
+          - agy
+          - codex
+      channel:
+        description: "Release channel"
+        type: choice
+        required: true
+        default: stable
+        options:
+          - stable
+          - beta
+          - canary
+      registry_base_url:
+        description: "Public HTTPS base URL for published adapter artifacts"
+        type: string
+        required: true
+        default: "https://images.bookcicle.com/rippflow-agent-adapters/v1"
+      sequence:
+        description: "Monotonic registry index sequence number for this channel"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  build-conformance-and-sign:
+    name: Build, Verify Conformance, Sign & Attest (${{ inputs.adapter }} / ${{ inputs.channel }})
+    runs-on: ubuntu-latest
+    environment: adapter-release-signing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Build portable WASI 0.2 adapter component
+        shell: bash
+        run: |
+          set -euo pipefail
+          ADAPTER="${{ inputs.adapter }}"
+          cargo test -p "rippflow-adapter-${ADAPTER}"
+          cargo build --target wasm32-wasip2 --release --target-dir target -p "rippflow-adapter-${ADAPTER}"
+          WASM="target/wasm32-wasip2/release/rippflow_adapter_${ADAPTER}.wasm"
+          cargo run -p rippflow-adapter-conformance --target-dir target -- "adapters/${ADAPTER}/adapter.toml" "$WASM"
+
+      - name: Sign adapter manifest and build channel index (protected signing key)
+        shell: bash
+        env:
+          SIGNING_KEY_PKCS8_B64: ${{ secrets.ADAPTER_RELEASE_ED25519_PKCS8_B64 }}
+          SIGNING_KEY_ID: ${{ secrets.ADAPTER_RELEASE_KEY_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY_PKCS8_B64:-}" ] || [ -z "${SIGNING_KEY_ID:-}" ]; then
+            echo "FATAL: Protected environment secrets ADAPTER_RELEASE_ED25519_PKCS8_B64 and ADAPTER_RELEASE_KEY_ID must be configured." >&2
+            exit 1
+          fi
+          ADAPTER="${{ inputs.adapter }}"
+          CHANNEL="${{ inputs.channel }}"
+          BASE_URL="${{ inputs.registry_base_url }}"
+          SEQ="${{ inputs.sequence }}"
+          WASM="target/wasm32-wasip2/release/rippflow_adapter_${ADAPTER}.wasm"
+          OUT_DIR="$RUNNER_TEMP/release-bundle"
+          mkdir -p "$OUT_DIR"
+
+          KEY_FILE="$RUNNER_TEMP/signing.pkcs8"
+          umask 077
+          printf '%s' "$SIGNING_KEY_PKCS8_B64" > "$KEY_FILE"
+          trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
+
+          cp "adapters/${ADAPTER}/adapter.toml" "$OUT_DIR/adapter.toml"
+          cp "$WASM" "$OUT_DIR/adapter.wasm"
+
+          cargo run -p rippflow-adapter-registry --target-dir target -- \
+            sign-manifest "$OUT_DIR/adapter.toml" "$OUT_DIR/adapter.wasm" "$KEY_FILE" "$SIGNING_KEY_ID" \
+            --source-commit "${{ github.sha }}" \
+            --build-workflow "release-adapter.yml" \
+            --attestation-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          ADAPTER_ID="official.${ADAPTER}"
+          VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('$OUT_DIR/adapter.toml','rb'))['adapter']['version'])")
+          ART_URI="${BASE_URL}/adapters/${ADAPTER_ID}/${VERSION}/adapter.wasm"
+          MAN_URI="${BASE_URL}/adapters/${ADAPTER_ID}/${VERSION}/adapter.toml"
+
+          cargo run -p rippflow-adapter-registry --target-dir target -- \
+            build-index "$OUT_DIR/index.json" "$SEQ" "$KEY_FILE" "$SIGNING_KEY_ID" \
+            --channel "$CHANNEL" \
+            --ttl-days 30 \
+            "${OUT_DIR}/adapter.toml|${ART_URI}|${MAN_URI}"
+
+          cargo run -p rippflow-adapter-registry --target-dir target -- \
+            verify-index "$OUT_DIR/index.json" registry/trusted-keys.json --channel "$CHANNEL"
+
+      - name: Generate GitHub build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ runner.temp }}/release-bundle/adapter.wasm
+
+      - name: Upload signed immutable release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-adapter-${{ inputs.adapter }}-${{ inputs.channel }}-seq-${{ inputs.sequence }}
+          path: ${{ runner.temp }}/release-bundle

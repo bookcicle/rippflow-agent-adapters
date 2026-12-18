@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const ADAPTER_CONTRACT_VERSION: &str = "1.0.0";
+pub const ADAPTER_CONTRACT_VERSION: &str = "1.1.0";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -210,6 +210,9 @@ pub enum OptionalCapability {
     Cancellation,
     GuiHandoffFallback,
     HealthCheck,
+    TerminalIntegration,
+    TranscriptParsing,
+    SessionDelete,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -607,13 +610,21 @@ pub struct ProgressEvent {
     pub data_json: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RawExecutionOutput {
     pub task_id: String,
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    #[serde(default)]
+    pub stdout_truncated: bool,
+    #[serde(default)]
+    pub stderr_truncated: bool,
+    #[serde(default)]
+    pub stdout_total_bytes: u64,
+    #[serde(default)]
+    pub stderr_total_bytes: u64,
     pub timed_out: bool,
     pub cancelled: bool,
     pub duration_ms: u64,
@@ -739,4 +750,62 @@ pub struct HealthReport {
     pub summary: String,
     pub diagnostics: Vec<String>,
     pub recovery_actions: Vec<String>,
+}
+
+/// Pure install & onboarding guidance owned by an adapter (contract `1.1.0`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallMetadata {
+    pub display_name: String,
+    pub official_url: Option<String>,
+    pub default_install_command: Option<String>,
+    pub install_command_by_os: Vec<KeyValue>,
+    pub ready_detail: Option<String>,
+    pub missing_detail: Option<String>,
+}
+
+/// Optional sanitized UI branding owned by an adapter (contract `1.1.0`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UiBranding {
+    pub icon_svg: Option<String>,
+    pub accent_color_hex: Option<String>,
+}
+
+/// Declarative terminal, session, Doctor, and chat invocation profile owned by an adapter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalProfile {
+    pub install: InstallMetadata,
+    pub branding: UiBranding,
+    pub match_binaries: Vec<String>,
+    pub match_subcommands: Vec<String>,
+    pub exclude_subcommands: Vec<String>,
+    pub launch_args: Vec<String>,
+    pub resume_args: Vec<String>,
+    pub resume_with_id_args: Vec<String>,
+    pub chat_ask_args: Vec<String>,
+    pub chat_model_args: Vec<String>,
+    pub chat_model_before_prompt: bool,
+    pub interactive_tui: bool,
+    pub supports_session_delete: bool,
+}
+
+/// Result of matching a shell-split interactive terminal argv against an adapter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchedTerminalCommand {
+    pub is_agent_session: bool,
+    pub is_interactive: bool,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
+    pub prompt_preview: Option<String>,
+}
+
+/// Separated collapsible thinking trace and final answer lines parsed from a transcript.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedTranscript {
+    pub thinking: Option<String>,
+    pub answer_lines: Vec<String>,
 }

@@ -1,0 +1,98 @@
+name: Emergency Adapter Revocation or Key Rotation
+
+# Protected workflow for issuing signed adapter release revocations, yanks, or
+# trust-root key rotation bundles without shipping a new Rippflow executable.
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Security operation"
+        type: choice
+        required: true
+        options:
+          - revoke-release
+          - yank-release
+          - sign-trust-root
+      channel:
+        description: "Target registry channel (for revoke-release / yank-release)"
+        type: choice
+        default: stable
+        options:
+          - stable
+          - beta
+          - canary
+      sequence:
+        description: "Monotonic registry index sequence number"
+        type: string
+        default: "2"
+      adapter_id:
+        description: "Adapter ID to revoke/yank (e.g. official.codex)"
+        type: string
+        default: ""
+      version:
+        description: "Adapter version to revoke/yank (e.g. 0.2.0)"
+        type: string
+        default: ""
+      reason:
+        description: "Human-readable revocation reason"
+        type: string
+        default: "Emergency security revocation"
+
+permissions:
+  contents: read
+
+jobs:
+  issue-signed-security-update:
+    name: Issue Signed Security Metadata (${{ inputs.action }})
+    runs-on: ubuntu-latest
+    environment: adapter-release-signing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Produce and verify signed revocation or trust-root bundle
+        shell: bash
+        env:
+          SIGNING_KEY_PKCS8_B64: ${{ secrets.ADAPTER_RELEASE_ED25519_PKCS8_B64 }}
+          SIGNING_KEY_ID: ${{ secrets.ADAPTER_RELEASE_KEY_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY_PKCS8_B64:-}" ] || [ -z "${SIGNING_KEY_ID:-}" ]; then
+            echo "FATAL: Protected signing secrets are required for revocation/key rotation." >&2
+            exit 1
+          fi
+          OUT_DIR="$RUNNER_TEMP/security-bundle"
+          mkdir -p "$OUT_DIR"
+          KEY_FILE="$RUNNER_TEMP/signing.pkcs8"
+          umask 077
+          printf '%s' "$SIGNING_KEY_PKCS8_B64" > "$KEY_FILE"
+          trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
+
+          ACTION="${{ inputs.action }}"
+          if [ "$ACTION" = "sign-trust-root" ]; then
+            cp registry/trusted-keys.json "$OUT_DIR/trusted-keys.json"
+            cargo run -p rippflow-adapter-registry --target-dir target -- \
+              sign-trust-root "$OUT_DIR/trusted-keys.json" "$KEY_FILE" "$SIGNING_KEY_ID"
+            cargo run -p rippflow-adapter-registry --target-dir target -- \
+              verify-trust-root "$OUT_DIR/trusted-keys.json" registry/trusted-keys.json
+          elif [ "$ACTION" = "revoke-release" ]; then
+            cargo run -p rippflow-adapter-registry --target-dir target -- \
+              build-index "$OUT_DIR/index.json" "${{ inputs.sequence }}" "$KEY_FILE" "$SIGNING_KEY_ID" \
+              --channel "${{ inputs.channel }}" \
+              --ttl-days 30 \
+              --revoke-release "${{ inputs.adapter_id }}|${{ inputs.version }}|${{ inputs.reason }}"
+            cargo run -p rippflow-adapter-registry --target-dir target -- \
+              verify-index "$OUT_DIR/index.json" registry/trusted-keys.json --channel "${{ inputs.channel }}"
+          elif [ "$ACTION" = "yank-release" ]; then
+            cargo run -p rippflow-adapter-registry --target-dir target -- \
+              build-index "$OUT_DIR/index.json" "${{ inputs.sequence }}" "$KEY_FILE" "$SIGNING_KEY_ID" \
+              --channel "${{ inputs.channel }}" \
+              --ttl-days 30 \
+              --yank "${{ inputs.adapter_id }}|${{ inputs.version }}"
+            cargo run -p rippflow-adapter-registry --target-dir target -- \
+              verify-index "$OUT_DIR/index.json" registry/trusted-keys.json --channel "${{ inputs.channel }}"
+          fi
+      - name: Upload signed security bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-security-update-${{ inputs.action }}
+          path: ${{ runner.temp }}/security-bundle

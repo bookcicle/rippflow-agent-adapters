@@ -1,0 +1,194 @@
+name: Upstream Compatibility — OpenAI Codex (codex)
+
+# Daily & manually dispatchable compatibility monitoring for official.codex.
+# - Separates Tier 1/2 (synthetic & recorded fixtures) from Tier 3 (real upstream binary probes)
+#   and opt-in Tier 4 (protected authenticated live probes).
+# - Verifies SHA-512 SRI integrity of downloaded npm tarballs before execution.
+# - Never auto-promotes or publishes adapter releases.
+# - Distinguishes upstream compatibility drift (exit 2) from infrastructure outage (exit 3).
+on:
+  schedule:
+    - cron: "15 7 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_version:
+        description: "Specific @openai/codex npm version or dist-tag to probe (default: latest)"
+        type: string
+        default: "latest"
+
+permissions:
+  contents: read
+
+jobs:
+  discover-upstream-release:
+    name: Discover Upstream Codex Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      latest_version: ${{ steps.discover.outputs.latest_version }}
+      prerelease_version: ${{ steps.discover.outputs.prerelease_version }}
+      target_version: ${{ steps.discover.outputs.target_version }}
+      tarball_url: ${{ steps.discover.outputs.tarball_url }}
+      tarball_integrity: ${{ steps.discover.outputs.tarball_integrity }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Query authoritative npm registry for @openai/codex
+        id: discover
+        shell: bash
+        run: |
+          set -euo pipefail
+          REQ_VER="${{ inputs.upstream_version || 'latest' }}"
+          python3 - "$REQ_VER" <<'PY' >> "$GITHUB_OUTPUT"
+          import json, sys, urllib.request
+
+          req_ver = sys.argv[1].strip() or "latest"
+          with urllib.request.urlopen("https://registry.npmjs.org/@openai/codex", timeout=20) as resp:
+              meta = json.load(resp)
+
+          dist_tags = meta.get("dist-tags", {})
+          latest = dist_tags.get("latest", "")
+          prerelease = ""
+          for tag in ("alpha", "beta", "next", "rc"):
+              if tag in dist_tags and dist_tags[tag] != latest:
+                  prerelease = f"{tag}:{dist_tags[tag]}"
+                  break
+
+          resolved = dist_tags.get(req_ver, req_ver)
+          ver_obj = meta.get("versions", {}).get(resolved)
+          if not ver_obj:
+              raise SystemExit(f"Upstream @openai/codex version '{resolved}' not found in npm registry")
+
+          dist = ver_obj.get("dist", {})
+          tarball = dist.get("tarball", "")
+          integrity = dist.get("integrity", "")
+          if not tarball.startswith("https://registry.npmjs.org/") or not integrity.startswith("sha512-"):
+              raise SystemExit(f"Invalid tarball or missing sha512 SRI integrity: {tarball} / {integrity}")
+
+          print(f"latest_version={latest}")
+          print(f"prerelease_version={prerelease}")
+          print(f"target_version={resolved}")
+          print(f"tarball_url={tarball}")
+          print(f"tarball_integrity={integrity}")
+          PY
+
+  recorded-and-synthetic:
+    name: Tier 1 & 2 — Synthetic & Recorded Fixtures (codex)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - name: Run unit, P0-1, and recorded-fixture regressions (codex)
+        run: cargo test -p rippflow-adapter-codex
+      - name: Build official.codex WASI 0.2 component
+        run: cargo build --target wasm32-wasip2 --release --target-dir target -p rippflow-adapter-codex
+      - name: Run Wasmtime conformance & security suite (codex)
+        run: cargo test -p rippflow-adapter-conformance --test conformance_suite official_codex_wasm_component
+
+  real-binary-probe:
+    name: Tier 3 — Real Upstream Codex Binary Probe (${{ matrix.os }})
+    needs: discover-upstream-release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - name: Download, verify SHA-512 SRI, and install @openai/codex into disposable prefix
+        id: install_upstream
+        shell: bash
+        env:
+          TARGET_VERSION: ${{ needs.discover-upstream-release.outputs.target_version }}
+          TARBALL_URL: ${{ needs.discover-upstream-release.outputs.tarball_url }}
+          TARBALL_INTEGRITY: ${{ needs.discover-upstream-release.outputs.tarball_integrity }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/codex-upstream-stage"
+          PREFIX_DIR="$RUNNER_TEMP/codex-upstream-prefix"
+          rm -rf "$STAGE_DIR" "$PREFIX_DIR"
+          mkdir -p "$STAGE_DIR" "$PREFIX_DIR"
+
+          TARBALL_FILE="$STAGE_DIR/codex.tgz"
+          curl -fsSL --retry 3 -o "$TARBALL_FILE" "$TARBALL_URL"
+
+          # Verify SHA-512 SRI integrity against npm registry metadata before installing.
+          ACTUAL_SRI=$(node -e "const fs=require('fs'),c=require('crypto'); console.log('sha512-'+c.createHash('sha512').update(fs.readFileSync(process.argv[1])).digest('base64'));" "$TARBALL_FILE")
+          if [ "$ACTUAL_SRI" != "$TARBALL_INTEGRITY" ]; then
+            echo "FATAL: SHA-512 SRI mismatch! expected=$TARBALL_INTEGRITY actual=$ACTUAL_SRI" >&2
+            exit 3
+          fi
+          echo "Verified npm tarball SRI: $ACTUAL_SRI"
+
+          # Install exact verified version into an isolated disposable prefix (never global).
+          npm install --no-audit --no-fund --prefix "$PREFIX_DIR" "@openai/codex@${TARGET_VERSION}"
+          BIN_DIR="$PREFIX_DIR/node_modules/.bin"
+          if [ ! -d "$BIN_DIR" ]; then
+            echo "FATAL: Expected binary directory missing at $BIN_DIR" >&2
+            exit 3
+          fi
+          echo "bin_dir=$BIN_DIR" >> "$GITHUB_OUTPUT"
+          echo "integrity_note=npm-sha512-sri-verified:${TARBALL_INTEGRITY}" >> "$GITHUB_OUTPUT"
+
+      - name: Build official.codex WASI 0.2 component
+        run: cargo build --target wasm32-wasip2 --release --target-dir target -p rippflow-adapter-codex
+
+      - name: Run WASI 0.2 real-binary probe in isolated disposable environment
+        id: probe
+        shell: bash
+        env:
+          BIN_DIR: ${{ steps.install_upstream.outputs.bin_dir }}
+          LATEST_VER: ${{ needs.discover-upstream-release.outputs.latest_version }}
+          PRERELEASE_VER: ${{ needs.discover-upstream-release.outputs.prerelease_version }}
+          INTEGRITY_NOTE: ${{ steps.install_upstream.outputs.integrity_note }}
+        run: |
+          set +e
+          EXTRA_ARGS=()
+          if [ -n "$PRERELEASE_VER" ]; then
+            EXTRA_ARGS+=(--prerelease-upstream "$PRERELEASE_VER")
+          fi
+          cargo run -p rippflow-adapter-conformance --target-dir target -- \
+            probe-real-binary \
+            adapters/codex/adapter.toml \
+            target/wasm32-wasip2/release/rippflow_adapter_codex.wasm \
+            --binary-dir "$BIN_DIR" \
+            --latest-upstream "$LATEST_VER" \
+            --artifact-integrity "$INTEGRITY_NOTE" \
+            --report-out "codex-real-binary-report-${{ matrix.os }}.json" \
+            "${EXTRA_ARGS[@]}"
+          RC=$?
+          set -e
+          echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
+          {
+            echo "### OpenAI Codex Real-Binary Probe (${{ matrix.os }})"
+            echo "- Target upstream release: \`${{ needs.discover-upstream-release.outputs.target_version }}\`"
+            echo "- Latest stable upstream: \`$LATEST_VER\`"
+            echo "- Integrity verification: \`$INTEGRITY_NOTE\`"
+            echo "- Probe exit code: \`$RC\` (0=compatible, 2=upstream_drift_detected, 3=infrastructure_error)"
+            echo "- Auto-promotion permitted: \`false\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RC" -eq 2 ]; then
+            echo "::error::Upstream compatibility DRIFT detected for official.codex on ${{ matrix.os }} (exit 2). Do not auto-promote; inspect uploaded report."
+            exit 2
+          elif [ "$RC" -ne 0 ]; then
+            echo "::error::Infrastructure failure during real-binary probe for official.codex on ${{ matrix.os }} (exit $RC)."
+            exit "$RC"
+          fi
+
+      - name: Upload scrubbed compatibility report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-upstream-compat-${{ matrix.os }}
+          path: codex-real-binary-report-${{ matrix.os }}.json
+          if-no-files-found: warn

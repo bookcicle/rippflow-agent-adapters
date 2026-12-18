@@ -6,11 +6,11 @@ agent_id = "codex"
 aliases = ["codex-cli"]
 display_name = "OpenAI Codex CLI"
 description = "Official Rippflow adapter for OpenAI Codex CLI (codex app-server model discovery and codex exec delegation)"
-version = "0.1.0"
-contract_version = "1.0.0"
+version = "0.2.0"
+contract_version = "1.1.0"
 compatible_host_versions = ">=0.1.4, <2.0.0"
 supported_upstream_versions = ">=0.100.0, <2.0.0"
-tested_upstream_versions = ["0.172.0"]
+tested_upstream_versions = ["0.170.0", "0.172.0"]
 platforms = [
     "macos-arm64",
     "macos-x86_64",
@@ -44,6 +44,7 @@ probe_commands = [
     ["codex", "--version"],
     ["codex", "login", "status"],
     ["codex", "exec", "--help"],
+    ["codex", "exec", "resume", "--help"],
     ["codex", "resume", "--help"],
 ]
 jsonrpc_probes = [

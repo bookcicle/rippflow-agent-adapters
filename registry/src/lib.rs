@@ -13,10 +13,13 @@ use std::path::Path;
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
-pub const SUPPORTED_CONTRACT_VERSION: &str = "1.0.0";
+pub const TRUST_ROOT_SCHEMA_VERSION: u32 = 1;
+pub const SUPPORTED_CONTRACT_VERSION: &str = "1.1.0";
+pub const SUPPORTED_CONTRACT_VERSIONS: &[&str] = &["1.0.0", "1.1.0"];
 
 const MANIFEST_DOMAIN_PREFIX: &[u8] = b"rippflow-agent-adapter-manifest-v1\0";
 const REGISTRY_DOMAIN_PREFIX: &[u8] = b"rippflow-agent-adapter-registry-v1\0";
+const TRUST_ROOT_DOMAIN_PREFIX: &[u8] = b"rippflow-agent-adapter-trust-root-v1\0";
 
 /// Official namespace prefixes reserved exclusively for verified Rippflow-published adapters.
 pub const OFFICIAL_NAMESPACE_PREFIXES: &[&str] = &["official.", "rippflow."];
@@ -569,20 +572,286 @@ pub fn validate_declared_indicator_path(raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// Signed registry index containing immutable versioned adapter releases.
+/// Signed registry index containing immutable versioned adapter releases and revocations.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistryIndex {
     pub schema_version: u32,
+    #[serde(default = "default_update_channel")]
+    pub channel: String,
     pub sequence: u64,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub key_id: String,
     pub adapters: Vec<RegistryAdapterRelease>,
+    #[serde(default)]
+    pub revoked_releases: Vec<RevokedAdapterRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_algorithm: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_base64: Option<String>,
+}
+
+/// Revoked adapter release entry distributed in signed registry metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokedAdapterRelease {
+    pub adapter_id: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+    pub reason: String,
+    pub revoked_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyLifecycleStatus {
+    Active,
+    Retired,
+    Revoked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedKeyRecord {
+    pub key_id: String,
+    pub algorithm: String,
+    pub publisher_tier: PublisherTier,
+    pub public_key_base64: String,
+    pub status: KeyLifecycleStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RootSignatureEntry {
+    pub key_id: String,
+    pub algorithm: String,
+    pub signature_base64: String,
+}
+
+/// Signed trust-root bundle supporting multi-key rotation, retirement, and revocation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustRootBundle {
+    pub schema_version: u32,
+    #[serde(default = "default_root_version")]
+    pub root_version: u64,
+    #[serde(default)]
+    pub issued_at_ms: u64,
+    #[serde(default)]
+    pub expires_at_ms: u64,
+    pub keys: Vec<TrustedKeyRecord>,
+    #[serde(default)]
+    pub revoked_key_ids: Vec<String>,
+    #[serde(default)]
+    pub root_signatures: Vec<RootSignatureEntry>,
+}
+
+fn default_root_version() -> u64 {
+    1
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CanonicalTrustRootSignable<'a> {
+    schema_version: u32,
+    root_version: u64,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    keys: &'a [TrustedKeyRecord],
+    revoked_key_ids: &'a [String],
+}
+
+pub fn canonical_trust_root_preimage(bundle: &TrustRootBundle) -> Result<Vec<u8>> {
+    let signable = CanonicalTrustRootSignable {
+        schema_version: bundle.schema_version,
+        root_version: bundle.root_version,
+        issued_at_ms: bundle.issued_at_ms,
+        expires_at_ms: bundle.expires_at_ms,
+        keys: &bundle.keys,
+        revoked_key_ids: &bundle.revoked_key_ids,
+    };
+    let json = serde_json::to_vec(&signable).context("serialize canonical trust root")?;
+    let mut out = Vec::with_capacity(TRUST_ROOT_DOMAIN_PREFIX.len() + json.len());
+    out.extend_from_slice(TRUST_ROOT_DOMAIN_PREFIX);
+    out.extend_from_slice(&json);
+    Ok(out)
+}
+
+pub fn sign_trust_root(bundle: &mut TrustRootBundle, pkcs8_b64: &str, key_id: &str) -> Result<()> {
+    let pkcs8 = base64::engine::general_purpose::STANDARD
+        .decode(pkcs8_b64.trim())
+        .context("decode Ed25519 PKCS#8 base64")?;
+    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8)
+        .map_err(|_| anyhow!("Invalid Ed25519 PKCS#8 private key"))?;
+    let preimage = canonical_trust_root_preimage(bundle)?;
+    let sig = kp.sign(&preimage);
+    let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+    bundle.root_signatures.retain(|s| s.key_id != key_id);
+    bundle.root_signatures.push(RootSignatureEntry {
+        key_id: key_id.to_string(),
+        algorithm: "ed25519".to_string(),
+        signature_base64: sig_b64,
+    });
+    Ok(())
+}
+
+impl TrustRootBundle {
+    pub fn is_key_revoked(&self, key_id: &str) -> bool {
+        if self
+            .revoked_key_ids
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(key_id))
+        {
+            return true;
+        }
+        self.keys.iter().any(|k| {
+            k.key_id.eq_ignore_ascii_case(key_id) && k.status == KeyLifecycleStatus::Revoked
+        })
+    }
+
+    /// Resolves a verifying key by `key_id`, enforcing active/retired/revoked lifecycle rules.
+    pub fn resolve_verifying_key(
+        &self,
+        key_id: &str,
+        allow_retired: bool,
+        now_ms: Option<u64>,
+    ) -> Result<&TrustedKeyRecord> {
+        ensure!(
+            !self.is_key_revoked(key_id),
+            "Signing key '{key_id}' has been REVOKED"
+        );
+        let rec = self
+            .keys
+            .iter()
+            .find(|k| k.key_id == key_id)
+            .ok_or_else(|| anyhow!("Unknown signing key_id '{key_id}'"))?;
+        ensure!(
+            rec.algorithm.eq_ignore_ascii_case("ed25519"),
+            "Unsupported key algorithm '{}' for '{key_id}'",
+            rec.algorithm
+        );
+        match rec.status {
+            KeyLifecycleStatus::Active => {}
+            KeyLifecycleStatus::Retired => {
+                ensure!(
+                    allow_retired,
+                    "Signing key '{key_id}' is retired and cannot sign fresh metadata"
+                );
+            }
+            KeyLifecycleStatus::Revoked => {
+                bail!("Signing key '{key_id}' has been REVOKED");
+            }
+        }
+        if let Some(now) = now_ms {
+            if let Some(nb) = rec.not_before_ms {
+                ensure!(now >= nb, "Signing key '{key_id}' is not yet valid");
+            }
+            if let Some(na) = rec.not_after_ms {
+                ensure!(now <= na, "Signing key '{key_id}' has expired");
+            }
+        }
+        Ok(rec)
+    }
+
+    /// Verifies a signed trust-root update chained from `current_root` (anti-rollback + signature).
+    pub fn verify_update_from(&self, current_root: &TrustRootBundle, now_ms: u64) -> Result<()> {
+        ensure!(
+            self.schema_version == TRUST_ROOT_SCHEMA_VERSION,
+            "Unsupported trust root schema_version {}",
+            self.schema_version
+        );
+        ensure!(
+            self.root_version >= current_root.root_version,
+            "Trust root rollback detected: root_version {} < current {}",
+            self.root_version,
+            current_root.root_version
+        );
+        if self.expires_at_ms > 0 {
+            ensure!(
+                self.expires_at_ms > self.issued_at_ms,
+                "Trust root has invalid validity window"
+            );
+            ensure!(
+                now_ms <= self.expires_at_ms,
+                "Trust root bundle expired at {} (now={})",
+                self.expires_at_ms,
+                now_ms
+            );
+        }
+        ensure!(
+            !self.root_signatures.is_empty(),
+            "Trust root update has no root_signatures"
+        );
+        let preimage = canonical_trust_root_preimage(self)?;
+        let mut verified = false;
+        for sig in &self.root_signatures {
+            if !sig.algorithm.eq_ignore_ascii_case("ed25519") {
+                continue;
+            }
+            let Ok(key_rec) = current_root.resolve_verifying_key(&sig.key_id, false, Some(now_ms))
+            else {
+                continue;
+            };
+            let Ok(pk_bytes) =
+                base64::engine::general_purpose::STANDARD.decode(key_rec.public_key_base64.trim())
+            else {
+                continue;
+            };
+            let Ok(sig_bytes) =
+                base64::engine::general_purpose::STANDARD.decode(sig.signature_base64.trim())
+            else {
+                continue;
+            };
+            if pk_bytes.len() == 32
+                && UnparsedPublicKey::new(&ED25519, &pk_bytes)
+                    .verify(&preimage, &sig_bytes)
+                    .is_ok()
+            {
+                verified = true;
+                break;
+            }
+        }
+        ensure!(
+            verified,
+            "Trust root bundle failed Ed25519 verification against all active trusted keys"
+        );
+        Ok(())
+    }
+}
+
+/// Verifies an `AdapterManifest` against a `TrustRootBundle`, returning the verified `key_id`.
+pub fn verify_manifest_with_trust_root(
+    manifest: &AdapterManifest,
+    trust_root: &TrustRootBundle,
+    allow_retired_key: bool,
+    now_ms: Option<u64>,
+) -> Result<String> {
+    let key_id = manifest
+        .publisher
+        .key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Manifest is missing publisher.key_id"))?;
+    let key_rec = trust_root.resolve_verifying_key(key_id, allow_retired_key, now_ms)?;
+    if manifest.publisher.tier == PublisherTier::Official {
+        ensure!(
+            key_rec.publisher_tier == PublisherTier::Official,
+            "Official adapter '{}' cannot be signed by non-official key '{}'",
+            manifest.adapter.id,
+            key_id
+        );
+    }
+    verify_manifest_signature(manifest, &key_rec.public_key_base64)?;
+    Ok(key_id.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -615,21 +884,25 @@ pub struct RegistryAdapterRelease {
 #[serde(rename_all = "camelCase")]
 struct CanonicalRegistrySignable<'a> {
     schema_version: u32,
+    channel: &'a str,
     sequence: u64,
     issued_at_ms: u64,
     expires_at_ms: u64,
     key_id: &'a str,
     adapters: &'a [RegistryAdapterRelease],
+    revoked_releases: &'a [RevokedAdapterRelease],
 }
 
 pub fn canonical_registry_preimage(index: &RegistryIndex) -> Result<Vec<u8>> {
     let signable = CanonicalRegistrySignable {
         schema_version: index.schema_version,
+        channel: &index.channel,
         sequence: index.sequence,
         issued_at_ms: index.issued_at_ms,
         expires_at_ms: index.expires_at_ms,
         key_id: &index.key_id,
         adapters: &index.adapters,
+        revoked_releases: &index.revoked_releases,
     };
     let json = serde_json::to_vec(&signable).context("serialize canonical registry index")?;
     let mut out = Vec::with_capacity(REGISTRY_DOMAIN_PREFIX.len() + json.len());
@@ -651,6 +924,31 @@ pub fn sign_registry_index(index: &mut RegistryIndex, pkcs8_b64: &str) -> Result
     Ok(())
 }
 
+/// Verifies registry index signature, channel binding, trust-root key lifecycle, freshness
+/// window, and monotonic anti-replay sequence.
+pub fn verify_registry_index_with_trust_root(
+    index: &RegistryIndex,
+    trust_root: &TrustRootBundle,
+    expected_channel: Option<&str>,
+    now_ms: u64,
+    min_sequence: u64,
+) -> Result<()> {
+    if let Some(ch) = expected_channel {
+        ensure!(
+            index.channel.eq_ignore_ascii_case(ch),
+            "Registry channel mismatch: expected '{ch}', got '{}'",
+            index.channel
+        );
+    }
+    let key_rec = trust_root.resolve_verifying_key(&index.key_id, false, Some(now_ms))?;
+    ensure!(
+        key_rec.publisher_tier == PublisherTier::Official,
+        "Registry index key '{}' is not an official trust-root key",
+        index.key_id
+    );
+    verify_registry_index(index, &key_rec.public_key_base64, now_ms, min_sequence)
+}
+
 /// Verifies registry index signature, freshness window, and monotonic anti-replay sequence.
 pub fn verify_registry_index(
     index: &RegistryIndex,
@@ -662,6 +960,10 @@ pub fn verify_registry_index(
         index.schema_version == REGISTRY_SCHEMA_VERSION,
         "Unsupported registry schema_version {}",
         index.schema_version
+    );
+    ensure!(
+        !index.channel.trim().is_empty(),
+        "Registry index channel must not be empty"
     );
     ensure!(
         index.sequence >= min_sequence,
@@ -834,11 +1136,13 @@ mod tests {
         let (priv_b64, pub_b64) = generate_ed25519_keypair().unwrap();
         let mut idx = RegistryIndex {
             schema_version: 1,
+            channel: "stable".to_string(),
             sequence: 5,
             issued_at_ms: 1_000,
             expires_at_ms: 10_000,
             key_id: "official-ed25519-v1".to_string(),
             adapters: vec![],
+            revoked_releases: vec![],
             signature_algorithm: None,
             signature_base64: None,
         };
@@ -848,5 +1152,97 @@ mod tests {
         assert!(verify_registry_index(&idx, &pub_b64, 5_000, 6).is_err());
         // Expired metadata fails:
         assert!(verify_registry_index(&idx, &pub_b64, 10_001, 1).is_err());
+    }
+
+    #[test]
+    fn trust_root_key_rotation_and_revocation_enforced() {
+        let (priv1, pub1) = generate_ed25519_keypair().unwrap();
+        let (priv2, pub2) = generate_ed25519_keypair().unwrap();
+        let mut root_v1 = TrustRootBundle {
+            schema_version: TRUST_ROOT_SCHEMA_VERSION,
+            root_version: 1,
+            issued_at_ms: 1_000,
+            expires_at_ms: 1_000_000,
+            keys: vec![TrustedKeyRecord {
+                key_id: "key-v1".into(),
+                algorithm: "ed25519".into(),
+                publisher_tier: PublisherTier::Official,
+                public_key_base64: pub1.clone(),
+                status: KeyLifecycleStatus::Active,
+                not_before_ms: None,
+                not_after_ms: None,
+                note: None,
+            }],
+            revoked_key_ids: vec![],
+            root_signatures: vec![],
+        };
+        sign_trust_root(&mut root_v1, &priv1, "key-v1").unwrap();
+        root_v1.verify_update_from(&root_v1, 5_000).unwrap();
+
+        // Rotate to key-v2 and revoke key-v1, signed by active key-v1.
+        let mut root_v2 = TrustRootBundle {
+            schema_version: TRUST_ROOT_SCHEMA_VERSION,
+            root_version: 2,
+            issued_at_ms: 5_000,
+            expires_at_ms: 2_000_000,
+            keys: vec![
+                TrustedKeyRecord {
+                    key_id: "key-v1".into(),
+                    algorithm: "ed25519".into(),
+                    publisher_tier: PublisherTier::Official,
+                    public_key_base64: pub1,
+                    status: KeyLifecycleStatus::Revoked,
+                    not_before_ms: None,
+                    not_after_ms: None,
+                    note: Some("Rotated out".into()),
+                },
+                TrustedKeyRecord {
+                    key_id: "key-v2".into(),
+                    algorithm: "ed25519".into(),
+                    publisher_tier: PublisherTier::Official,
+                    public_key_base64: pub2,
+                    status: KeyLifecycleStatus::Active,
+                    not_before_ms: None,
+                    not_after_ms: None,
+                    note: None,
+                },
+            ],
+            revoked_key_ids: vec!["key-v1".into()],
+            root_signatures: vec![],
+        };
+        sign_trust_root(&mut root_v2, &priv1, "key-v1").unwrap();
+        root_v2.verify_update_from(&root_v1, 10_000).unwrap();
+
+        // Manifest signed by revoked key-v1 MUST be rejected under root_v2!
+        let mut m = sample_official_manifest();
+        sign_manifest(&mut m, &priv1, "key-v1").unwrap();
+        assert!(verify_manifest_with_trust_root(&m, &root_v2, true, Some(10_000)).is_err());
+
+        // Manifest signed by active key-v2 succeeds under root_v2!
+        sign_manifest(&mut m, &priv2, "key-v2").unwrap();
+        assert_eq!(
+            verify_manifest_with_trust_root(&m, &root_v2, false, Some(10_000)).unwrap(),
+            "key-v2"
+        );
+
+        // Channel mismatch in registry index fails verification.
+        let mut idx = RegistryIndex {
+            schema_version: 1,
+            channel: "beta".into(),
+            sequence: 1,
+            issued_at_ms: 5_000,
+            expires_at_ms: 50_000,
+            key_id: "key-v2".into(),
+            adapters: vec![],
+            revoked_releases: vec![],
+            signature_algorithm: None,
+            signature_base64: None,
+        };
+        sign_registry_index(&mut idx, &priv2).unwrap();
+        assert!(
+            verify_registry_index_with_trust_root(&idx, &root_v2, Some("stable"), 10_000, 1)
+                .is_err()
+        );
+        verify_registry_index_with_trust_root(&idx, &root_v2, Some("beta"), 10_000, 1).unwrap();
     }
 }
