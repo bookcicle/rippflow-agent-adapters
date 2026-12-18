@@ -44,6 +44,7 @@ fn recorded_fixture_models_and_verified_success() {
         duration_ms: 1420,
         requested_model: Some("gemini-4-neon-low".into()),
         requested_session_id: None,
+        ..Default::default()
     });
     assert_eq!(parsed.disposition, ResultDisposition::VerifiedSuccess);
     assert_eq!(parsed.summary, "WORMHOLE-AGY-OK");
@@ -72,6 +73,7 @@ fn recorded_fixture_error_and_truncated_json_drift() {
         duration_ms: 200,
         requested_model: None,
         requested_session_id: None,
+        ..Default::default()
     });
     assert_eq!(failed.disposition, ResultDisposition::VerifiedFailure);
 
@@ -85,6 +87,7 @@ fn recorded_fixture_error_and_truncated_json_drift() {
         duration_ms: 200,
         requested_model: None,
         requested_session_id: None,
+        ..Default::default()
     });
     assert_eq!(
         indet.disposition,
@@ -172,6 +175,7 @@ fn auth_expiry_and_session_continuation_guards() {
         duration_ms: 100,
         requested_model: None,
         requested_session_id: Some("conv_example_001".into()),
+        ..Default::default()
     });
     assert_eq!(
         mismatch.disposition,
@@ -189,6 +193,7 @@ fn auth_expiry_and_session_continuation_guards() {
         duration_ms: 50,
         requested_model: None,
         requested_session_id: None,
+        ..Default::default()
     });
     assert_eq!(arg_err.disposition, ResultDisposition::VerifiedFailure);
     assert_eq!(arg_err.error_code.as_deref(), Some("cli_argument_error"));

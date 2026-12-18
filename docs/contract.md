@@ -1,6 +1,8 @@
-# Adapter Contract Reference (`rippflow:agent-adapter@1.0.0`)
+# Adapter Contract Reference (`rippflow:agent-adapter@1.1.0`)
 
-Canonical WIT definition: [`wit/rippflow-agent-adapter-1.0.0.wit`](../wit/rippflow-agent-adapter-1.0.0.wit).
+Canonical WIT definitions:
+- [`wit/rippflow-agent-adapter-1.1.0.wit`](../wit/rippflow-agent-adapter-1.1.0.wit) (current, adds `terminal-integration` and explicit truncation telemetry in `raw-execution-output`)
+- [`wit/rippflow-agent-adapter-1.0.0.wit`](../wit/rippflow-agent-adapter-1.0.0.wit) (preserved for host backward compatibility)
 
 ## Exported Adapter Operations (`interface adapter`)
 
@@ -21,6 +23,18 @@ Canonical WIT definition: [`wit/rippflow-agent-adapter-1.0.0.wit`](../wit/rippfl
 | `prepare-followup` | Optional (`followup-messages`) | Proposes a typed `ExecutionPlan` delivering a follow-up prompt to an explicit session ID. |
 | `cancellation-capabilities` | Required | Declares process termination / graceful signal / protocol cancel behavior. |
 | `health-check` | Optional (`health-check`) | Runs aggregated diagnostics and actionable recovery steps. |
+
+## Exported Terminal Integration Operations (`interface terminal-integration`, `@1.1.0`)
+
+Pure, side-effect-free operations enabling Rippflow Core to integrate any official or community adapter's terminal sessions, Doctor install guidance, transcript rendering, and session deletion without vendor-specific core code:
+
+| Operation | Purpose |
+| --- | --- |
+| `describe-terminal-profile` | Declares install metadata, branding accent/SVG, matched binaries, excluded subcommands, and launch/resume/chat templates. |
+| `match-terminal-command(argv)` | Recognizes an interactive or non-interactive CLI invocation, returning model, session ID, and prompt preview. |
+| `extract-session-id(output-chunk)` | Extracts a vendor session/thread/conversation identifier from bounded terminal output. |
+| `parse-transcript(lines)` | Separates collapsible thinking/reasoning traces from final answer lines. |
+| `prepare-session-delete(session-id)` | Proposes a validated `ExecutionPlan` to delete a vendor session when supported. |
 
 ## Host-Mediated Capabilities (`interface host`)
 

@@ -155,10 +155,41 @@ pub trait AgentAdapter {
             recovery_actions,
         }
     }
+
+    // --- Contract 1.1.0 pure terminal/session/UI integration hooks (default safe stubs) ---
+
+    fn describe_terminal_profile(&self) -> TerminalProfile {
+        let meta = self.describe();
+        TerminalProfile {
+            install: InstallMetadata {
+                display_name: meta.display_name,
+                ..Default::default()
+            },
+            branding: UiBranding::default(),
+            match_binaries: meta.declared_executables,
+            ..Default::default()
+        }
+    }
+
+    fn match_terminal_command(&self, _argv: &[String]) -> Option<MatchedTerminalCommand> {
+        None
+    }
+
+    fn extract_session_id(&self, _output_chunk: &str) -> Option<String> {
+        None
+    }
+
+    fn parse_transcript(&self, _lines: &[String]) -> Option<ParsedTranscript> {
+        None
+    }
+
+    fn prepare_session_delete(&self, _session_id: &str) -> Result<ExecutionPlan, AdapterError> {
+        Err(AdapterError::unsupported("prepare-session-delete"))
+    }
 }
 
 /// Exports an [`AgentAdapter`] implementation as a WASI 0.2 WASM Component implementing
-/// `world agent-adapter` (`rippflow:agent-adapter@1.0.0`).
+/// `world agent-adapter` (`rippflow:agent-adapter@1.1.0`).
 #[macro_export]
 macro_rules! export_agent_adapter {
     ($adapter_ty:ty) => {
@@ -166,7 +197,10 @@ macro_rules! export_agent_adapter {
         mod __rippflow_wasm_adapter_export {
             #[allow(unused_imports)]
             use super::*;
-            use $crate::wasm_bindings::{wit, AdapterComponentBridge, WitAdapterGuest};
+            use $crate::wasm_bindings::{
+                wit, wit_terminal, AdapterComponentBridge, WitAdapterGuest,
+                WitTerminalIntegrationGuest,
+            };
 
             struct ComponentExport;
 
@@ -225,6 +259,28 @@ macro_rules! export_agent_adapter {
                 }
                 fn health_check() -> wit::HealthReport {
                     AdapterComponentBridge::<$adapter_ty>::health_check()
+                }
+            }
+
+            impl WitTerminalIntegrationGuest for ComponentExport {
+                fn describe_terminal_profile() -> wit_terminal::TerminalProfile {
+                    AdapterComponentBridge::<$adapter_ty>::describe_terminal_profile()
+                }
+                fn match_terminal_command(
+                    argv: Vec<String>,
+                ) -> Option<wit_terminal::MatchedTerminalCommand> {
+                    AdapterComponentBridge::<$adapter_ty>::match_terminal_command(argv)
+                }
+                fn extract_session_id(output_chunk: String) -> Option<String> {
+                    AdapterComponentBridge::<$adapter_ty>::extract_session_id(output_chunk)
+                }
+                fn parse_transcript(lines: Vec<String>) -> Option<wit_terminal::ParsedTranscript> {
+                    AdapterComponentBridge::<$adapter_ty>::parse_transcript(lines)
+                }
+                fn prepare_session_delete(
+                    session_id: String,
+                ) -> Result<wit::ExecutionPlan, wit::AdapterError> {
+                    AdapterComponentBridge::<$adapter_ty>::prepare_session_delete(session_id)
                 }
             }
 

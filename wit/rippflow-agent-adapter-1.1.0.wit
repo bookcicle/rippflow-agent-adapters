@@ -1,0 +1,825 @@
+package rippflow:agent-adapter@1.1.0;
+
+/// Canonical versioned types for the Rippflow Open-Source Agent Adapter Contract.
+///
+/// Architectural & security invariants:
+/// - Adapters are portable WASI 0.2 WASM components with ZERO direct access to
+///   the host filesystem, environment variables, credentials, raw sockets, or shell.
+/// - All privileged interactions flow through typed `host` calls validated against
+///   the adapter's signed manifest (`adapter.toml`).
+/// - Status dimensions (installation, authentication, availability, model discovery,
+///   compatibility, execution modes) are strictly independent and never overloaded.
+/// - Exit code 0 alone is NEVER sufficient proof of verified completion when
+///   structured completion evidence is expected; adapters must emit
+///   `result-disposition::indeterminate-unverified` with redacted diagnostics.
+interface types {
+    /// Structured diagnostic severity levels.
+    enum log-level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    /// Host-enforced error classification returned from host capability brokers.
+    enum host-error-kind {
+        /// Capability, executable alias, config path, or HTTP host was not declared
+        /// in the adapter manifest or was denied by host security policy.
+        capability-denied,
+        /// Input argument violated host safety rules (e.g. path traversal, NUL byte,
+        /// secret file access, SSRF private IP).
+        invalid-request,
+        /// Declared binary or resource was not found on the host.
+        not-found,
+        /// Operation exceeded host-enforced wall-clock timeout.
+        timeout,
+        /// Host resource or byte budget was exceeded.
+        resource-exceeded,
+        /// Downstream I/O, spawn, or network failure.
+        io-error,
+    }
+
+    /// Structured error returned by host-mediated capability calls.
+    record host-error {
+        kind: host-error-kind,
+        code: string,
+        message: string,
+    }
+
+    /// Structured error returned by adapter operations.
+    enum adapter-error-kind {
+        unsupported-operation,
+        not-installed,
+        authentication-required,
+        incompatible-upstream,
+        invalid-request,
+        policy-violation,
+        probe-failed,
+        internal-error,
+    }
+
+    record adapter-error {
+        kind: adapter-error-kind,
+        code: string,
+        message: string,
+        recovery-guidance: option<string>,
+    }
+
+    /// Sanitized host environment metadata populated exclusively by the trusted host.
+    record host-environment {
+        operating-system: string,
+        architecture: string,
+        rippflow-host-version: string,
+        contract-version: string,
+        timestamp-ms: u64,
+    }
+
+    /// Result of resolving a manifest-declared executable alias on the host.
+    record executable-probe {
+        alias: string,
+        found: bool,
+        /// Platform executable class (e.g. "binary", "script", "shim", "unknown").
+        platform-kind: string,
+    }
+
+    /// Bounded, read-only, non-shell subprocess probe against a manifest-declared
+    /// executable alias and allowlisted subcommand prefix.
+    record probe-command-request {
+        executable-alias: string,
+        args: list<string>,
+        stdin-payload: option<string>,
+        timeout-ms: option<u32>,
+        max-output-bytes: option<u32>,
+    }
+
+    /// Bounded, secret-redacted probe command output returned by the trusted host.
+    record probe-command-response {
+        exit-code: option<s32>,
+        stdout: string,
+        stderr: string,
+        timed-out: bool,
+        truncated: bool,
+        duration-ms: u64,
+    }
+
+    /// Bounded read-only HTTP GET request to a manifest-declared allowlisted host.
+    /// When `auth-env-var` is specified (and declared in the manifest), the trusted
+    /// host injects the authorization header itself so the guest never sees the secret.
+    record http-probe-request {
+        url: string,
+        /// Optional manifest-declared env var whose value the host injects as
+        /// `Authorization: Bearer <val>` (or custom `auth-header-name`).
+        auth-env-var: option<string>,
+        auth-header-name: option<string>,
+        auth-header-prefix: option<string>,
+        extra-headers: list<key-value>,
+        timeout-ms: option<u32>,
+    }
+
+    record http-probe-response {
+        status: u16,
+        body: string,
+        retry-after-secs: option<u64>,
+        truncated: bool,
+    }
+
+    record key-value {
+        key: string,
+        value: string,
+    }
+
+    /// Execution modes supported by an agent adapter (independent from integration kind).
+    enum execution-mode {
+        interactive,
+        handoff-only,
+        autonomous-cli-delegation,
+        structured-subprocess-protocol,
+        local-inference,
+        external-model-provider,
+    }
+
+    /// Optional contract capabilities explicitly advertised by an adapter.
+    enum optional-capability {
+        version-detection,
+        compatibility-probing,
+        authentication-discovery,
+        model-discovery,
+        autonomous-execution,
+        progress-streaming,
+        session-discovery,
+        session-resume,
+        followup-messages,
+        cancellation,
+        gui-handoff-fallback,
+        health-check,
+        terminal-integration,
+        transcript-parsing,
+        session-delete,
+    }
+
+    /// Independent status dimension: Installation status.
+    enum installation-status {
+        installed,
+        not-installed,
+        registered,
+        external-service,
+        unreachable,
+        unknown,
+    }
+
+    /// Independent status dimension: Authentication status.
+    enum authentication-status {
+        authenticated,
+        authentication-required,
+        authentication-expired,
+        authentication-failed,
+        not-required,
+        unverified,
+        unknown,
+    }
+
+    /// Sanitized authentication mechanism category (never contains credentials or PII).
+    enum auth-method-kind {
+        subscription,
+        api-key,
+        oauth,
+        local-service,
+        vertex-ai,
+        cloud-gateway,
+        provider-managed,
+        none,
+        unknown,
+    }
+
+    /// Independent status dimension: Runtime availability & workload readiness.
+    enum runtime-availability {
+        available,
+        busy,
+        at-capacity,
+        starting,
+        offline,
+        unreachable,
+        disabled,
+        unknown,
+    }
+
+    /// Independent status dimension: Upstream compatibility state (P0).
+    enum compatibility-state {
+        /// Upstream version and protocol probes matched tested expectations.
+        verified,
+        /// Upstream version is outside tested set or newer minor/patch, but probes succeeded.
+        compatible-unverified,
+        /// Autonomous execution or discovery is partially impaired; safe fallback (e.g.
+        /// handoff-only) remains available.
+        degraded,
+        /// Upstream CLI/protocol is incompatible; autonomous execution must be refused.
+        incompatible,
+        /// Upstream binary/runtime is not installed or unreachable.
+        unavailable,
+    }
+
+    /// Independent status dimension: Model discovery completeness.
+    enum model-discovery-status {
+        complete,
+        partial,
+        configured-only,
+        provider-managed,
+        authentication-required,
+        permission-denied,
+        unsupported,
+        unavailable,
+        refreshing,
+        stale,
+        unknown,
+    }
+
+    /// Provenance / evidence tier for model discovery results.
+    enum model-discovery-evidence {
+        provider-verified,
+        runtime-reported,
+        installed-locally,
+        self-registered,
+        configured,
+        cached,
+        unknown,
+    }
+
+    /// How a model may be addressed on the runtime.
+    enum model-selection-support {
+        explicit,
+        alias-only,
+        default-only,
+        provider-managed,
+        unsupported,
+        unknown,
+    }
+
+    /// Truthful availability status of an individual model.
+    enum model-availability-status {
+        installed,
+        authenticated-usable,
+        available-for-new-sessions,
+        active-in-session,
+        requires-authorization,
+        unknown,
+    }
+
+    /// Where model inference physically runs.
+    enum inference-locality {
+        local-device,
+        hosted-cloud,
+        self-hosted-network,
+        hybrid,
+        unknown,
+    }
+
+    /// Integration architecture classification.
+    enum integration-kind {
+        cli-agent,
+        ide-agent,
+        gui-app,
+        local-model-server,
+        api-endpoint,
+        self-registered-runtime,
+        plugin,
+        unknown,
+    }
+
+    /// Static self-description returned by `describe()`.
+    record adapter-metadata {
+        /// Stable namespaced adapter identity (e.g. "official.agy", "official.codex").
+        adapter-id: string,
+        /// Primary agent identifier exposed to users/schedulers (e.g. "antigravity", "codex").
+        agent-id: string,
+        /// Additional agent aliases recognized by this adapter (e.g. ["agy"]).
+        agent-aliases: list<string>,
+        display-name: string,
+        description: string,
+        provider: string,
+        adapter-version: string,
+        contract-version: string,
+        integration-kind: integration-kind,
+        inference-locality: inference-locality,
+        supported-execution-modes: list<execution-mode>,
+        optional-capabilities: list<optional-capability>,
+        declared-executables: list<string>,
+        declared-app-bundles: list<string>,
+        supported-upstream-range: string,
+        tested-upstream-versions: list<string>,
+        default-discovery-ttl-ms: u64,
+        max-concurrency: u32,
+    }
+
+    /// Result of `detect-installation()`.
+    record installation-report {
+        status: installation-status,
+        active-executable-alias: option<string>,
+        cli-installed: bool,
+        gui-installed: bool,
+        runtime-id: string,
+        runtime-name: string,
+        detail: option<string>,
+        install-guidance: option<string>,
+    }
+
+    /// Result of `detect-version()`.
+    record version-report {
+        raw-output: option<string>,
+        normalized-version: option<string>,
+        protocol-version: option<string>,
+        detected: bool,
+        detail: option<string>,
+    }
+
+    /// Input context for `probe-compatibility()`.
+    record compatibility-probe-context {
+        detected-version: option<string>,
+        cli-installed: bool,
+        gui-installed: bool,
+    }
+
+    /// Result of `probe-compatibility()`.
+    record compatibility-report {
+        state: compatibility-state,
+        autonomous-execution-compatible: bool,
+        handoff-fallback-available: bool,
+        upstream-version: option<string>,
+        protocol-negotiated: option<string>,
+        diagnostics: list<string>,
+        recovery-guidance: option<string>,
+    }
+
+    /// Result of `discover-authentication()`.
+    record auth-report {
+        status: authentication-status,
+        method: auth-method-kind,
+        detail: string,
+        remediation: option<string>,
+    }
+
+    /// Normalized model descriptor returned by `discover-models()`.
+    record model-descriptor {
+        model-id: string,
+        display-name: option<string>,
+        provider: string,
+        runtime-id: option<string>,
+        model-family: option<string>,
+        model-version: option<string>,
+        status: model-availability-status,
+        context-window: option<u64>,
+        max-output-tokens: option<u64>,
+        input-modalities: list<string>,
+        output-modalities: list<string>,
+        supports-reasoning: option<bool>,
+        supported-reasoning-levels: list<string>,
+        default-reasoning-level: option<string>,
+        supports-structured-output: option<bool>,
+        supports-vision: option<bool>,
+        supports-audio: option<bool>,
+        supports-streaming: option<bool>,
+        supports-tools: option<bool>,
+        locality: inference-locality,
+        is-default: bool,
+        is-alias: bool,
+        resolved-model-id: option<string>,
+        usable: option<bool>,
+        selection-support: model-selection-support,
+        evidence: model-discovery-evidence,
+        discovery-source: option<string>,
+        hidden: bool,
+    }
+
+    /// Input context for `discover-models()`.
+    record model-discovery-context {
+        auth-status: authentication-status,
+        auth-method: auth-method-kind,
+        cli-installed: bool,
+        gui-installed: bool,
+    }
+
+    /// Complete model discovery report separating catalog from config/policy.
+    record model-discovery-output {
+        status: model-discovery-status,
+        evidence: model-discovery-evidence,
+        source: option<string>,
+        models: list<model-descriptor>,
+        configured-default-model: option<string>,
+        default-resolved-model: option<string>,
+        default-selection-policy: option<string>,
+        explicit-model-selection-supported: bool,
+        automatic-model-selection-supported: bool,
+        supported-selection-mechanisms: list<string>,
+        requires-local-model-install: bool,
+        verified-for-runtime: bool,
+        failure-code: option<string>,
+        failure-reason: option<string>,
+        limitation-note: option<string>,
+        /// Optional updated auth status verified during model discovery (e.g. HTTP 401 or live CLI).
+        observed-auth-status: option<authentication-status>,
+        observed-auth-detail: option<string>,
+    }
+
+    /// Result of `discover-capabilities()`.
+    record capability-report {
+        capabilities: list<string>,
+        verified-capabilities: list<string>,
+        supported-task-types: list<string>,
+        supported-input-types: list<string>,
+        supported-output-types: list<string>,
+        supported-execution-modes: list<execution-mode>,
+        interactive: bool,
+        handoff-only: bool,
+        session-creation-supported: bool,
+        existing-session-targeting-supported: bool,
+        workspace-restrictions: list<string>,
+        compatibility-note: option<string>,
+    }
+
+    /// Workspace access policy enforced by the trusted host.
+    enum workspace-access-mode {
+        read-only,
+        read-write,
+        isolated-worktree,
+    }
+
+    /// Host-mediated sandbox preference proposed by an adapter.
+    /// Host ALWAYS retains final authority and read-only integrity verification.
+    enum execution-sandbox-mode {
+        /// Apply host default OS sandbox wrappers (e.g. macOS Seatbelt / Linux unshare).
+        host-default,
+        /// Agent applies its own internal Seatbelt/Landlock sandbox (avoids nested Seatbelt
+        /// failures on macOS); host STILL enforces staged workspace copy & SHA-256 integrity.
+        delegated-to-agent-sandbox,
+    }
+
+    /// Expected stdout format for completion evidence verification.
+    enum output-format {
+        json-document,
+        ndjson-stream,
+        plain-text,
+    }
+
+    /// Working directory policy for execution.
+    enum working-dir-policy {
+        use-sandbox-cwd,
+        none,
+    }
+
+    /// Task execution request supplied by the trusted host to `prepare-execution()`.
+    record execution-request {
+        task-id: string,
+        title: string,
+        instructions: string,
+        requested-model: option<string>,
+        reasoning-effort: option<string>,
+        workspace-mode: workspace-access-mode,
+        allow-workspace-write: bool,
+        allow-network-access: bool,
+        /// Resolved sandbox working directory path (informational for flags like `-C <cwd>`).
+        sandbox-cwd: string,
+        timeout-secs: u64,
+        session-id: option<string>,
+        /// Optional JSON metadata supplied by requester.
+        metadata-json: option<string>,
+    }
+
+    /// Typed execution proposal returned by `prepare-execution`, `prepare-resume`, or `prepare-followup`.
+    /// The trusted host validates every field against manifest & policy before spawning.
+    record execution-plan {
+        executable-alias: string,
+        args: list<string>,
+        stdin-payload: option<string>,
+        working-dir-policy: working-dir-policy,
+        sandbox-mode: execution-sandbox-mode,
+        env-overrides: list<key-value>,
+        expected-output-format: output-format,
+        /// When true, exit code 0 without valid structured completion evidence MUST yield
+        /// `result-disposition::indeterminate-unverified` (never verified success).
+        requires-structured-completion-evidence: bool,
+        /// Echoed requested model (host verifies adapter never silently substituted a different model).
+        requested-model: option<string>,
+        /// Echoed requested session ID (host verifies adapter never silently targeted a different session).
+        requested-session-id: option<string>,
+        launch-summary: string,
+    }
+
+    /// Incremental stdout/stderr chunk passed to `parse-progress()`.
+    record progress-chunk {
+        task-id: string,
+        stream-name: string,
+        data: string,
+    }
+
+    /// Normalized progress event extracted from agent output.
+    record progress-event {
+        kind: string,
+        message: string,
+        progress-pct: option<u8>,
+        model-observed: option<string>,
+        session-id-observed: option<string>,
+        data-json: option<string>,
+    }
+
+    /// Bounded, sanitized raw execution output passed by the host to `parse-result()`.
+    record raw-execution-output {
+        task-id: string,
+        exit-code: option<s32>,
+        stdout: string,
+        stderr: string,
+        stdout-truncated: bool,
+        stderr-truncated: bool,
+        stdout-total-bytes: u64,
+        stderr-total-bytes: u64,
+        timed-out: bool,
+        cancelled: bool,
+        duration-ms: u64,
+        requested-model: option<string>,
+        requested-session-id: option<string>,
+    }
+
+    /// Authoritative completion disposition (P0 upstream compatibility & failure handling).
+    enum result-disposition {
+        /// Exit code 0 AND required structured completion evidence validated cleanly.
+        verified-success,
+        /// Definitive error reported by non-zero exit or structured error payload.
+        verified-failure,
+        /// Upstream process may have executed side effects, but completion evidence is
+        /// missing, malformed, truncated, or follows an incompatible schema.
+        /// Host MUST NOT report success, MUST NOT auto-retry, and MUST block dependent tasks.
+        indeterminate-unverified,
+        /// Execution was cancelled before completion.
+        cancelled,
+        /// Execution exceeded deadline before completion.
+        timed-out,
+    }
+
+    /// Token & timing usage metrics reported by the upstream agent.
+    record token-usage {
+        input-tokens: option<u64>,
+        output-tokens: option<u64>,
+        thinking-tokens: option<u64>,
+        cache-read-tokens: option<u64>,
+        total-tokens: option<u64>,
+        duration-ms: option<u64>,
+    }
+
+    /// Normalized execution result returned by `parse-result()`.
+    record parsed-execution-result {
+        disposition: result-disposition,
+        compatibility: compatibility-state,
+        summary: string,
+        confirmed-model: option<string>,
+        session-id: option<string>,
+        output-json: option<string>,
+        usage: option<token-usage>,
+        error-code: option<string>,
+        error-message: option<string>,
+        diagnostics: list<string>,
+        recovery-guidance: option<string>,
+        side-effects-possible: bool,
+    }
+
+    /// Input context for `discover-sessions()`.
+    record session-discovery-context {
+        workspace-cwd: option<string>,
+        limit: u32,
+    }
+
+    /// Normalized agent session descriptor.
+    record session-descriptor {
+        session-id: string,
+        title: option<string>,
+        model: option<string>,
+        created-at-ms: option<u64>,
+        updated-at-ms: option<u64>,
+        resumable: bool,
+    }
+
+    /// Request for `prepare-resume()`.
+    record resume-request {
+        task-id: string,
+        session-id: string,
+        prompt: option<string>,
+        requested-model: option<string>,
+        workspace-mode: workspace-access-mode,
+        allow-workspace-write: bool,
+        allow-network-access: bool,
+        sandbox-cwd: string,
+        timeout-secs: u64,
+    }
+
+    /// Request for `prepare-followup()`.
+    record followup-request {
+        task-id: string,
+        session-id: string,
+        message: string,
+        requested-model: option<string>,
+        workspace-mode: workspace-access-mode,
+        allow-workspace-write: bool,
+        allow-network-access: bool,
+        sandbox-cwd: string,
+        timeout-secs: u64,
+    }
+
+    /// Cancellation behavior advertised by `cancellation-capabilities()`.
+    record cancellation-policy {
+        supports-process-termination: bool,
+        supports-graceful-signal: bool,
+        supports-protocol-cancel: bool,
+        grace-period-ms: u32,
+        note: option<string>,
+    }
+
+    /// Diagnostic health report returned by `health-check()`.
+    record health-report {
+        healthy: bool,
+        installation: installation-status,
+        authentication: authentication-status,
+        availability: runtime-availability,
+        compatibility: compatibility-state,
+        upstream-version: option<string>,
+        summary: string,
+        diagnostics: list<string>,
+        recovery-actions: list<string>,
+    }
+}
+
+/// Trusted host-mediated capability broker imported by every WASM agent adapter.
+///
+/// Every call is validated against the adapter's signed manifest (`adapter.toml`)
+/// and host security policy. No unrestricted filesystem, env, network, shell, or
+/// generic process execution capability is exposed.
+interface host {
+    use types.{
+        executable-probe,
+        host-environment,
+        host-error,
+        http-probe-request,
+        http-probe-response,
+        log-level,
+        probe-command-request,
+        probe-command-response,
+    };
+
+    /// Returns authoritative host OS, architecture, host version, contract version, and time.
+    host-info: func() -> host-environment;
+
+    /// Resolves a manifest-declared executable alias on the host PATH / standard install dirs.
+    which-declared-executable: func(alias: string) -> result<executable-probe, host-error>;
+
+    /// Checks whether a manifest-declared desktop app bundle / .desktop entry is installed.
+    check-declared-app-bundle: func(app-id: string) -> result<bool, host-error>;
+
+    /// Runs a bounded, read-only, non-shell probe command for a manifest-declared executable
+    /// alias and allowlisted subcommand prefix. Output is bounded and secret-redacted.
+    run-declared-probe: func(req: probe-command-request) -> result<probe-command-response, host-error>;
+
+    /// Opens a host-bounded, read-only stdio JSON-RPC probe session for an allowlisted
+    /// manifest-declared command (e.g. `["codex", "app-server"]`). Host enforces hard
+    /// timeouts, turn/byte caps, secret redaction, and guaranteed child reaping on drop.
+    jsonrpc-session-open: func(
+        executable-alias: string,
+        args: list<string>,
+        timeout-ms: u32,
+    ) -> result<u64, host-error>;
+
+    /// Sends one bounded JSON-RPC message line to an open probe session.
+    jsonrpc-session-send: func(session-id: u64, message-json: string) -> result<_, host-error>;
+
+    /// Receives the next bounded, secret-redacted JSON-RPC line from an open probe session.
+    /// Returns `ok(none)` on clean EOF.
+    jsonrpc-session-recv: func(session-id: u64, timeout-ms: u32) -> result<option<string>, host-error>;
+
+    /// Terminates and reaps an open JSON-RPC probe session immediately.
+    jsonrpc-session-close: func(session-id: u64);
+
+    /// Reads a manifest-declared non-secret configuration file (e.g. `~/.codex/config.toml`).
+    /// Host rejects secret/credential filenames (`auth.json`, `.env*`, `*key*`, `*token*`,
+    /// `*secret*`, `.ssh/*`, `.aws/*`), traversal, escaping symlinks, and redacts output.
+    read-declared-config: func(config-id: string) -> result<option<string>, host-error>;
+
+    /// Checks existence ONLY of a manifest-declared indicator path (e.g. `~/.codex/auth.json`)
+    /// without ever reading or exposing a single byte of file contents.
+    check-declared-file-exists: func(path-id: string) -> result<bool, host-error>;
+
+    /// Checks whether a manifest-declared environment variable is set and non-empty
+    /// WITHOUT ever exposing its secret value to the guest component.
+    check-declared-env-present: func(var-name: string) -> result<bool, host-error>;
+
+    /// Performs a bounded read-only HTTP GET to a manifest-declared allowlisted HTTPS host.
+    /// Host blocks SSRF / private IPs and injects `auth-env-var` headers directly so secrets
+    /// never enter WASM memory.
+    http-get-declared-endpoint: func(req: http-probe-request) -> result<http-probe-response, host-error>;
+
+    /// Emits a bounded, host-redacted diagnostic message attributed to this adapter.
+    emit-diagnostic: func(level: log-level, code: string, message: string);
+}
+
+/// Vendor-neutral adapter interface exported by every Rippflow WASM agent adapter component.
+interface adapter {
+    use types.{
+        adapter-error,
+        adapter-metadata,
+        auth-report,
+        cancellation-policy,
+        capability-report,
+        compatibility-probe-context,
+        compatibility-report,
+        execution-plan,
+        execution-request,
+        followup-request,
+        health-report,
+        installation-report,
+        model-discovery-context,
+        model-discovery-output,
+        parsed-execution-result,
+        progress-chunk,
+        progress-event,
+        raw-execution-output,
+        resume-request,
+        session-descriptor,
+        session-discovery-context,
+        version-report,
+    };
+
+    describe: func() -> adapter-metadata;
+    detect-installation: func() -> installation-report;
+    detect-version: func() -> version-report;
+    probe-compatibility: func(ctx: compatibility-probe-context) -> compatibility-report;
+    discover-authentication: func() -> auth-report;
+    discover-models: func(ctx: model-discovery-context) -> model-discovery-output;
+    discover-capabilities: func() -> capability-report;
+    prepare-execution: func(req: execution-request) -> result<execution-plan, adapter-error>;
+    parse-progress: func(chunk: progress-chunk) -> list<progress-event>;
+    parse-result: func(raw: raw-execution-output) -> parsed-execution-result;
+    discover-sessions: func(ctx: session-discovery-context) -> result<list<session-descriptor>, adapter-error>;
+    prepare-resume: func(req: resume-request) -> result<execution-plan, adapter-error>;
+    prepare-followup: func(req: followup-request) -> result<execution-plan, adapter-error>;
+    cancellation-capabilities: func() -> cancellation-policy;
+    health-check: func() -> health-report;
+}
+
+/// Pure, host-I/O-free terminal, session, Doctor, branding, and transcript integration
+/// interface introduced in contract `1.1.0`. Allows official and community adapters to own
+/// all vendor-specific interactive CLI matching, session extraction, resume/delete syntax,
+/// transcript folding, and install guidance with ZERO vendor logic in Rippflow core.
+interface terminal-integration {
+    use types.{adapter-error, execution-plan, key-value};
+
+    record install-metadata {
+        display-name: string,
+        official-url: option<string>,
+        default-install-command: option<string>,
+        install-command-by-os: list<key-value>,
+        ready-detail: option<string>,
+        missing-detail: option<string>,
+    }
+
+    record ui-branding {
+        icon-svg: option<string>,
+        accent-color-hex: option<string>,
+    }
+
+    record terminal-profile {
+        install: install-metadata,
+        branding: ui-branding,
+        match-binaries: list<string>,
+        match-subcommands: list<string>,
+        exclude-subcommands: list<string>,
+        launch-args: list<string>,
+        resume-args: list<string>,
+        resume-with-id-args: list<string>,
+        chat-ask-args: list<string>,
+        chat-model-args: list<string>,
+        chat-model-before-prompt: bool,
+        interactive-tui: bool,
+        supports-session-delete: bool,
+    }
+
+    record matched-terminal-command {
+        is-agent-session: bool,
+        is-interactive: bool,
+        model: option<string>,
+        session-id: option<string>,
+        prompt-preview: option<string>,
+    }
+
+    record parsed-transcript {
+        thinking: option<string>,
+        answer-lines: list<string>,
+    }
+
+    describe-terminal-profile: func() -> terminal-profile;
+    match-terminal-command: func(argv: list<string>) -> option<matched-terminal-command>;
+    extract-session-id: func(output-chunk: string) -> option<string>;
+    parse-transcript: func(lines: list<string>) -> option<parsed-transcript>;
+    prepare-session-delete: func(session-id: string) -> result<execution-plan, adapter-error>;
+}
+
+/// Canonical Component Model world implemented by every portable Rippflow agent adapter.
+world agent-adapter {
+    import host;
+    export adapter;
+    export terminal-integration;
+}
