@@ -474,45 +474,10 @@ pub fn validate_manifest(manifest: &AdapterManifest) -> Result<()> {
         );
     }
 
-    // Validate http_hosts (forbid loopback, private RFC1918, link-local, IPv6 ULA, and metadata hosts).
+    // Validate http_hosts (forbid loopback, private RFC1918, CGNAT, link-local, IPv6 ULA,
+    // IPv4-mapped IPv6, and metadata hosts without false-blocking public domains like fc.example.com).
     for host in &manifest.capabilities.http_hosts {
-        let h = host.trim().to_ascii_lowercase();
-        let host_only = h
-            .trim_start_matches('[')
-            .split(']')
-            .next()
-            .unwrap_or(&h)
-            .split(':')
-            .next()
-            .unwrap_or(&h);
-        let is_private_172 = host_only
-            .strip_prefix("172.")
-            .and_then(|rest| rest.split('.').next())
-            .and_then(|oct| oct.parse::<u8>().ok())
-            .is_some_and(|o| (16..=31).contains(&o));
-        let is_forbidden_host = host_only == "localhost"
-            || host_only.ends_with(".localhost")
-            || host_only.ends_with(".internal")
-            || host_only == "0.0.0.0"
-            || host_only == "::1"
-            || host_only == "::"
-            || host_only.starts_with("127.")
-            || host_only.starts_with("169.254.")
-            || host_only.starts_with("10.")
-            || host_only.starts_with("192.168.")
-            || is_private_172
-            || host_only.starts_with("fe80:")
-            || host_only.starts_with("fc")
-            || host_only.starts_with("fd");
-        ensure!(
-            !h.is_empty()
-                && !h.contains('/')
-                && !h.contains('\\')
-                && !h.contains('@')
-                && !h.contains(' ')
-                && !is_forbidden_host,
-            "Invalid or forbidden capabilities.http_hosts entry '{host}'"
-        );
+        validate_declared_http_host(host)?;
     }
 
     // Validate artifact metadata.
@@ -530,6 +495,116 @@ pub fn validate_manifest(manifest: &AdapterManifest) -> Result<()> {
         "artifact.sha256 must be a 64-character lowercase hex SHA-256 digest"
     );
 
+    Ok(())
+}
+
+/// Returns true when an IP address belongs to a non-public, loopback, private RFC1918,
+/// CGNAT (100.64.0.0/10), link-local/metadata, IPv6 ULA (`fc00::/7`), or IPv4-mapped
+/// non-public IPv6 range that must never be reachable via adapter `http_hosts`.
+pub fn is_forbidden_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || oct[0] == 0
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_forbidden_ssrf_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Validates a single declared `capabilities.http_hosts` entry without truncating IPv6
+/// literals or false-blocking legitimate public domains starting with `fc`/`fd`.
+pub fn validate_declared_http_host(host: &str) -> Result<()> {
+    let h = host.trim().to_ascii_lowercase();
+    ensure!(
+        !h.is_empty()
+            && !h.contains('/')
+            && !h.contains('\\')
+            && !h.contains('@')
+            && !h.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "Invalid or forbidden capabilities.http_hosts entry '{host}'"
+    );
+
+    if let Some(after_open) = h.strip_prefix('[') {
+        let Some((inner, rest)) = after_open.split_once(']') else {
+            bail!("Malformed bracketed IPv6 capabilities.http_hosts entry '{host}'");
+        };
+        if !rest.is_empty() {
+            let port_str = rest.strip_prefix(':').ok_or_else(|| {
+                anyhow!("Malformed port in capabilities.http_hosts entry '{host}'")
+            })?;
+            port_str
+                .parse::<u16>()
+                .map_err(|_| anyhow!("Invalid port in capabilities.http_hosts entry '{host}'"))?;
+        }
+        let v6: std::net::Ipv6Addr = inner.parse().map_err(|_| {
+            anyhow!("Invalid IPv6 literal in capabilities.http_hosts entry '{host}'")
+        })?;
+        ensure!(
+            !is_forbidden_ssrf_ip(std::net::IpAddr::V6(v6)),
+            "Forbidden non-public IPv6 capabilities.http_hosts entry '{host}'"
+        );
+        return Ok(());
+    }
+
+    if h.matches(':').count() > 1 {
+        let v6: std::net::Ipv6Addr = h.parse().map_err(|_| {
+            anyhow!("Invalid IPv6 literal in capabilities.http_hosts entry '{host}'")
+        })?;
+        ensure!(
+            !is_forbidden_ssrf_ip(std::net::IpAddr::V6(v6)),
+            "Forbidden non-public IPv6 capabilities.http_hosts entry '{host}'"
+        );
+        return Ok(());
+    }
+
+    let host_only = if let Some((name, port_str)) = h.split_once(':') {
+        port_str
+            .parse::<u16>()
+            .map_err(|_| anyhow!("Invalid port in capabilities.http_hosts entry '{host}'"))?;
+        name
+    } else {
+        h.as_str()
+    };
+    ensure!(
+        !host_only.is_empty() && !host_only.contains('[') && !host_only.contains(']'),
+        "Invalid capabilities.http_hosts entry '{host}'"
+    );
+
+    if let Ok(ip) = host_only.parse::<std::net::IpAddr>() {
+        ensure!(
+            !is_forbidden_ssrf_ip(ip),
+            "Forbidden non-public IP capabilities.http_hosts entry '{host}'"
+        );
+        return Ok(());
+    }
+
+    let forbidden_domain = host_only == "localhost"
+        || host_only.ends_with(".localhost")
+        || host_only.ends_with(".local")
+        || host_only.ends_with(".internal")
+        || host_only.ends_with(".lan")
+        || host_only.ends_with(".home.arpa");
+    ensure!(
+        !forbidden_domain,
+        "Forbidden local/internal capabilities.http_hosts entry '{host}'"
+    );
     Ok(())
 }
 
@@ -1311,5 +1386,43 @@ mod tests {
                 .is_err()
         );
         verify_registry_index_with_trust_root(&idx, &root_v2, Some("beta"), 10_000, 1).unwrap();
+    }
+
+    #[test]
+    fn ipv6_and_ssrf_http_hosts_validation_blocks_private_and_allows_public_fc_domains() {
+        let mut m = sample_official_manifest();
+        for forbidden in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "localhost",
+            "metadata.internal",
+            "[::1]",
+            "[::1]:8443",
+            "[::]",
+            "[fe80::1]",
+            "[fc00::1]",
+            "[fd12:3456::1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:169.254.169.254]",
+            "::1",
+            "::ffff:10.0.0.1",
+        ] {
+            m.capabilities.http_hosts = vec![forbidden.to_string()];
+            assert!(
+                validate_manifest(&m).is_err(),
+                "expected forbidden http_host '{forbidden}' to be rejected"
+            );
+        }
+        m.capabilities.http_hosts = vec![
+            "api.openai.com".to_string(),
+            "fc.example.com".to_string(),
+            "fdn.example.org".to_string(),
+        ];
+        validate_manifest(&m).unwrap();
     }
 }
