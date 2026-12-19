@@ -14,19 +14,21 @@
 //!   yields `ResultDisposition::IndeterminateUnverified` (never false `VerifiedSuccess`).
 
 use rippflow_agent_adapter_sdk::helpers::{
-    evaluate_version_compatibility, extract_semver_token, is_safe_session_id,
-    normalize_explicit_model, scrub_secrets, strip_ansi_and_spinners, truncate_chars,
+    evaluate_version_compatibility, extract_semver_token, has_truncation_marker,
+    is_safe_session_id, models_match, normalize_explicit_model, scrub_secrets,
+    strip_ansi_and_spinners, truncate_chars,
 };
 use rippflow_agent_adapter_sdk::{
     export_agent_adapter, AdapterError, AdapterErrorKind, AdapterMetadata, AgentAdapter,
     AuthMethodKind, AuthReport, AuthenticationStatus, CancellationPolicy, CapabilityReport,
     CompatibilityProbeContext, CompatibilityReport, CompatibilityState, ExecutionMode,
     ExecutionPlan, ExecutionRequest, ExecutionSandboxMode, FollowupRequest, HostApi,
-    InferenceLocality, InstallationReport, InstallationStatus, IntegrationKind, LogLevel,
-    ModelAvailabilityStatus, ModelDescriptor, ModelDiscoveryContext, ModelDiscoveryEvidence,
-    ModelDiscoveryOutput, ModelDiscoveryStatus, ModelSelectionSupport, OptionalCapability,
-    OutputFormat, ParsedExecutionResult, ProbeCommandRequest, ProgressChunk, ProgressEvent,
-    RawExecutionOutput, ResultDisposition, ResumeRequest, TokenUsage, VersionReport,
+    InferenceLocality, InstallMetadata, InstallationReport, InstallationStatus, IntegrationKind,
+    LogLevel, MatchedTerminalCommand, ModelAvailabilityStatus, ModelDescriptor,
+    ModelDiscoveryContext, ModelDiscoveryEvidence, ModelDiscoveryOutput, ModelDiscoveryStatus,
+    ModelSelectionSupport, OptionalCapability, OutputFormat, ParsedExecutionResult,
+    ParsedTranscript, ProbeCommandRequest, ProgressChunk, ProgressEvent, RawExecutionOutput,
+    ResultDisposition, ResumeRequest, TerminalProfile, TokenUsage, UiBranding, VersionReport,
     WorkingDirPolicy, ADAPTER_CONTRACT_VERSION,
 };
 use serde_json::Value;
@@ -35,7 +37,7 @@ use std::collections::HashSet;
 pub const ADAPTER_ID: &str = "official.agy";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_UPSTREAM_RANGE: &str = ">=1.0.0, <2.0.0";
-pub const TESTED_UPSTREAM_VERSIONS: &[&str] = &["1.6.0"];
+pub const TESTED_UPSTREAM_VERSIONS: &[&str] = &["1.6.0", "1.6.1"];
 
 #[derive(Default)]
 pub struct AntigravityWasmAdapter;
@@ -375,6 +377,8 @@ impl AgentAdapter for AntigravityWasmAdapter {
                 OptionalCapability::Cancellation,
                 OptionalCapability::GuiHandoffFallback,
                 OptionalCapability::HealthCheck,
+                OptionalCapability::TerminalIntegration,
+                OptionalCapability::TranscriptParsing,
             ],
             declared_executables: vec!["agy".to_string(), "antigravity".to_string()],
             declared_app_bundles: vec![
@@ -871,17 +875,23 @@ impl AgentAdapter for AntigravityWasmAdapter {
             };
         }
 
-        let parsed = parse_agy_json_payload(&clean_out);
+        let truncated = raw.stdout_truncated || has_truncation_marker(&clean_out);
+        let doc_scan = parse_agy_json_documents(&clean_out);
+        let parsed = doc_scan.documents.last().cloned();
 
-        let confirmed_model = parsed
-            .as_ref()
-            .and_then(|v| v.get("model").and_then(Value::as_str))
+        let confirmed_model = doc_scan
+            .documents
+            .iter()
+            .rev()
+            .find_map(|v| v.get("model").and_then(Value::as_str))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let session_id = parsed
-            .as_ref()
-            .and_then(|v| {
+        let session_id = doc_scan
+            .documents
+            .iter()
+            .rev()
+            .find_map(|v| {
                 v.get("conversation_id")
                     .or_else(|| v.get("session_id"))
                     .and_then(Value::as_str)
@@ -889,14 +899,6 @@ impl AgentAdapter for AntigravityWasmAdapter {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let status_str = parsed
-            .as_ref()
-            .and_then(|v| v.get("status").and_then(Value::as_str))
-            .map(str::trim);
-        let is_error_flag = parsed
-            .as_ref()
-            .and_then(|v| v.get("is_error").and_then(Value::as_bool))
-            .unwrap_or(false);
         let response_text = parsed
             .as_ref()
             .and_then(|v| {
@@ -907,12 +909,59 @@ impl AgentAdapter for AntigravityWasmAdapter {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let json_error = parsed
-            .as_ref()
-            .and_then(|v| v.get("error").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+
+        let mut saw_ok_doc = false;
+        let mut saw_explicit_failed_doc = false;
+        let mut saw_unknown_status_doc = false;
+        let mut unknown_status_value: Option<String> = None;
+        let mut first_structured_error: Option<String> = None;
+        for doc in &doc_scan.documents {
+            let st = doc.get("status").and_then(Value::as_str).map(str::trim);
+            let doc_ok = st.is_some_and(is_agy_ok_status);
+            let doc_explicit_fail_status = st.is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "error"
+                        | "failed"
+                        | "failure"
+                        | "cancelled"
+                        | "canceled"
+                        | "timeout"
+                        | "timed_out"
+                        | "denied"
+                        | "rejected"
+                        | "aborted"
+                )
+            });
+            let doc_is_err_flag = doc
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let doc_err = extract_agy_structured_error(doc);
+            let doc_explicit_failed =
+                doc_explicit_fail_status || doc_is_err_flag || doc_err.is_some();
+            if doc_ok && !doc_explicit_failed {
+                saw_ok_doc = true;
+            }
+            if doc_explicit_failed {
+                saw_explicit_failed_doc = true;
+                if first_structured_error.is_none() {
+                    first_structured_error = doc_err.or_else(|| {
+                        st.filter(|s| !is_agy_ok_status(s))
+                            .map(|s| format!("Antigravity reported terminal status '{s}'"))
+                    });
+                }
+            } else if let Some(s) = st.filter(|s| !is_agy_ok_status(s)) {
+                // Unknown or non-terminal status (e.g. "in_progress", "partial", or renamed upstream status)
+                // on exit 0 must yield IndeterminateUnverified rather than VerifiedFailure or VerifiedSuccess.
+                saw_unknown_status_doc = true;
+                if unknown_status_value.is_none() {
+                    unknown_status_value = Some(s.to_string());
+                }
+            }
+        }
+        let contradictory_multi_doc =
+            doc_scan.documents.len() > 1 && saw_ok_doc && saw_explicit_failed_doc;
 
         let usage = Some(TokenUsage {
             input_tokens: parsed
@@ -934,20 +983,125 @@ impl AgentAdapter for AntigravityWasmAdapter {
             duration_ms: Some(raw.duration_ms),
         });
 
-        let status_explicitly_ok = status_str.is_some_and(|s| {
-            s.eq_ignore_ascii_case("success")
-                || s.eq_ignore_ascii_case("completed")
-                || s.eq_ignore_ascii_case("ok")
-        });
-        let status_explicitly_failed = status_str.is_some() && !status_explicitly_ok;
+        // 1. Contradictory multi-document statuses (e.g. SUCCESS followed by FAILED) -> IndeterminateUnverified.
+        if contradictory_multi_doc {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: CompatibilityState::Degraded,
+                summary:
+                    "Antigravity emitted contradictory terminal JSON documents; outcome is indeterminate."
+                        .to_string(),
+                confirmed_model,
+                session_id,
+                output_json: Some(
+                    serde_json::json!({
+                        "indeterminate": true,
+                        "phase": AgyExecutionPhase::Indeterminate.as_str(),
+                        "contradictoryDocuments": true,
+                        "documentCount": doc_scan.documents.len(),
+                        "exitCode": raw.exit_code,
+                    })
+                    .to_string(),
+                ),
+                usage,
+                error_code: Some("contradictory_terminal_events".to_string()),
+                error_message: Some(
+                    first_structured_error.unwrap_or_else(|| {
+                        "Observed both success and failure terminal documents in stdout."
+                            .to_string()
+                    }),
+                ),
+                diagnostics: vec![format!("documents={}", doc_scan.documents.len())],
+                recovery_guidance: Some(
+                    "Do not auto-retry side-effecting work. Inspect workspace changes before continuing."
+                        .to_string(),
+                ),
+                side_effects_possible: true,
+            };
+        }
 
-        // Non-zero exit or structured error/failure status -> VerifiedFailure.
-        if raw.exit_code != Some(0)
-            || status_explicitly_failed
-            || is_error_flag
-            || json_error.is_some()
-        {
-            let err_detail = json_error
+        // 2. Output truncation on exit 0 prevents reliable verification -> IndeterminateUnverified.
+        if raw.exit_code == Some(0) && truncated {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: CompatibilityState::Degraded,
+                summary:
+                    "Antigravity CLI stdout was truncated before completion could be verified; outcome is indeterminate."
+                        .to_string(),
+                confirmed_model,
+                session_id,
+                output_json: Some(
+                    serde_json::json!({
+                        "indeterminate": true,
+                        "phase": AgyExecutionPhase::Indeterminate.as_str(),
+                        "exitCode": 0,
+                        "stdoutTruncated": true,
+                        "stdoutTotalBytes": raw.stdout_total_bytes,
+                        "stdoutSample": truncate_chars(&clean_out, 4096),
+                    })
+                    .to_string(),
+                ),
+                usage,
+                error_code: Some("output_truncated".to_string()),
+                error_message: Some(
+                    "Antigravity stdout exceeded host capture limits or contained a truncation marker."
+                        .to_string(),
+                ),
+                diagnostics: vec![format!(
+                    "stdout_truncated=true stdout_total_bytes={}",
+                    raw.stdout_total_bytes
+                )],
+                recovery_guidance: Some(
+                    "Do not auto-retry side-effecting work. Inspect workspace state before continuing."
+                        .to_string(),
+                ),
+                side_effects_possible: true,
+            };
+        }
+
+        // 3. Partial or malformed JSON tail on exit 0 -> MUST NOT fall back to an earlier JSON object!
+        if raw.exit_code == Some(0) && doc_scan.malformed_json {
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: CompatibilityState::Incompatible,
+                summary:
+                    "Antigravity CLI emitted partial or malformed JSON output; outcome is indeterminate."
+                        .to_string(),
+                confirmed_model,
+                session_id,
+                output_json: Some(
+                    serde_json::json!({
+                        "indeterminate": true,
+                        "phase": AgyExecutionPhase::Indeterminate.as_str(),
+                        "exitCode": 0,
+                        "malformedJson": true,
+                        "parsedDocuments": doc_scan.documents.len(),
+                        "stdoutSample": truncate_chars(&clean_out, 4096),
+                    })
+                    .to_string(),
+                ),
+                usage,
+                error_code: Some("malformed_stream_output".to_string()),
+                error_message: Some(
+                    "Stdout contained partial or malformed JSON after or instead of a valid terminal document."
+                        .to_string(),
+                ),
+                diagnostics: vec![format!(
+                    "parsed_documents={} stdout_preview: {}",
+                    doc_scan.documents.len(),
+                    truncate_chars(clean_out.trim(), 512)
+                )],
+                recovery_guidance: Some(
+                    "Do not auto-retry side-effecting work. Inspect workspace state and update the `agy` adapter."
+                        .to_string(),
+                ),
+                side_effects_possible: true,
+            };
+        }
+
+        // 4. Non-zero exit or explicit structured error / explicit failed status -> VerifiedFailure.
+        if raw.exit_code != Some(0) || saw_explicit_failed_doc || first_structured_error.is_some() {
+            let err_detail = first_structured_error
                 .clone()
                 .or_else(|| {
                     (!clean_err.trim().is_empty()).then(|| truncate_chars(&clean_err, 2000))
@@ -956,7 +1110,7 @@ impl AgentAdapter for AntigravityWasmAdapter {
                 .unwrap_or_else(|| {
                     format!("Antigravity CLI exited with status {:?}", raw.exit_code)
                 });
-            let summary = json_error
+            let summary = first_structured_error
                 .or_else(|| response_text.clone())
                 .map(|s| truncate_chars(&s, 400))
                 .unwrap_or_else(|| {
@@ -971,6 +1125,7 @@ impl AgentAdapter for AntigravityWasmAdapter {
                 output_json: parsed.map(|v| v.to_string()).or_else(|| {
                     Some(
                         serde_json::json!({
+                            "phase": AgyExecutionPhase::TerminalFailure.as_str(),
                             "stdout": truncate_chars(&clean_out, 8192),
                             "stderr": truncate_chars(&clean_err, 4096),
                             "exitCode": raw.exit_code,
@@ -1002,19 +1157,45 @@ impl AgentAdapter for AntigravityWasmAdapter {
             };
         }
 
-        // P0: Exit code 0 MUST still supply valid structured JSON completion evidence!
+        if saw_unknown_status_doc {
+            let st_label = unknown_status_value.as_deref().unwrap_or("unknown");
+            return ParsedExecutionResult {
+                disposition: ResultDisposition::IndeterminateUnverified,
+                compatibility: CompatibilityState::Incompatible,
+                summary: format!(
+                    "Antigravity CLI exited 0 with unrecognized/non-terminal status '{st_label}'; outcome is indeterminate."
+                ),
+                confirmed_model,
+                session_id,
+                output_json: parsed.map(|v| v.to_string()),
+                usage,
+                error_code: Some("unknown_completion_status".to_string()),
+                error_message: Some(format!(
+                    "Unrecognized or non-terminal Antigravity status '{st_label}' on exit 0."
+                )),
+                diagnostics: vec![format!("status={st_label}")],
+                recovery_guidance: Some(
+                    "Do not auto-retry side-effecting work. Inspect workspace state and update the Antigravity adapter if upstream status values changed."
+                        .to_string(),
+                ),
+                side_effects_possible: true,
+            };
+        }
+
+        // 5. P0-1: Exit code 0 MUST supply a valid Antigravity JSON object with explicit ok `status`!
         let Some(ref obj) = parsed else {
             return ParsedExecutionResult {
                 disposition: ResultDisposition::IndeterminateUnverified,
                 compatibility: CompatibilityState::Incompatible,
                 summary:
-                    "Antigravity CLI exited 0 without valid JSON completion evidence; outcome is unverified."
+                    "Antigravity CLI exited 0 without valid JSON completion evidence; outcome is indeterminate."
                         .to_string(),
                 confirmed_model: None,
                 session_id: None,
                 output_json: Some(
                     serde_json::json!({
                         "indeterminate": true,
+                        "phase": AgyExecutionPhase::NotStarted.as_str(),
                         "exitCode": 0,
                         "stdoutSample": truncate_chars(&clean_out, 4096),
                         "stderrSample": truncate_chars(&clean_err, 2048),
@@ -1027,9 +1208,10 @@ impl AgentAdapter for AntigravityWasmAdapter {
                     "Exit code 0 received, but stdout was empty, truncated, or not a valid Antigravity JSON object."
                         .to_string(),
                 ),
-                diagnostics: vec![
-                    format!("stdout_preview: {}", truncate_chars(clean_out.trim(), 512)),
-                ],
+                diagnostics: vec![format!(
+                    "stdout_preview: {}",
+                    truncate_chars(clean_out.trim(), 512)
+                )],
                 recovery_guidance: Some(
                     "Do not auto-retry side-effecting work. Inspect the workspace and update the `agy` adapter (`rippflow agents update agy`) or fall back to manual handoff."
                         .to_string(),
@@ -1038,13 +1220,19 @@ impl AgentAdapter for AntigravityWasmAdapter {
             };
         };
 
-        // Require explicit completion evidence (status == SUCCESS/OK/COMPLETED AND/OR non-empty response/result).
-        if !status_explicitly_ok && response_text.is_none() {
+        // Arbitrary JSON containing `result`/`response` without an explicit terminal `status`
+        // MUST NEVER establish verified completion.
+        let final_status_ok = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(is_agy_ok_status);
+        if !final_status_ok {
             return ParsedExecutionResult {
                 disposition: ResultDisposition::IndeterminateUnverified,
                 compatibility: CompatibilityState::Incompatible,
                 summary:
-                    "Antigravity JSON output lacked required completion fields (`status` / `response`); outcome is unverified."
+                    "Antigravity JSON output lacked an explicit terminal success `status`; outcome is indeterminate."
                         .to_string(),
                 confirmed_model,
                 session_id,
@@ -1052,7 +1240,7 @@ impl AgentAdapter for AntigravityWasmAdapter {
                 usage,
                 error_code: Some("missing_completion_evidence".to_string()),
                 error_message: Some(
-                    "Upstream JSON schema changed: neither a recognized success `status` nor a non-empty `response`/`result` field was present."
+                    "Upstream JSON output did not contain an explicit recognized success `status` field (`SUCCESS`/`COMPLETED`/`OK`)."
                         .to_string(),
                 ),
                 diagnostics: vec![format!(
@@ -1069,30 +1257,125 @@ impl AgentAdapter for AntigravityWasmAdapter {
             };
         }
 
-        // Reject silent session mismatch if host asked for a specific conversation ID and upstream returned a different one.
-        if let (Some(req_sid), Some(actual_sid)) =
-            (raw.requested_session_id.as_deref(), session_id.as_deref())
+        // 6. Enforce session continuity when a specific conversation ID was requested.
+        if let Some(req_sid) = raw
+            .requested_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            if !req_sid.eq_ignore_ascii_case(actual_sid) {
+            match session_id.as_deref() {
+                None => {
+                    return ParsedExecutionResult {
+                        disposition: ResultDisposition::IndeterminateUnverified,
+                        compatibility: CompatibilityState::Degraded,
+                        summary: format!(
+                            "Antigravity omitted `conversation_id` confirmation for requested session '{req_sid}'; continuity is unverified."
+                        ),
+                        confirmed_model,
+                        session_id: None,
+                        output_json: Some(obj.to_string()),
+                        usage,
+                        error_code: Some("unverified_session_continuity".to_string()),
+                        error_message: Some(format!(
+                            "Requested session '{req_sid}', but Antigravity omitted `conversation_id`/`session_id`."
+                        )),
+                        diagnostics: vec![],
+                        recovery_guidance: Some(
+                            "Verify conversation history before continuing.".to_string(),
+                        ),
+                        side_effects_possible: true,
+                    };
+                }
+                Some(actual_sid) if !req_sid.eq_ignore_ascii_case(actual_sid) => {
+                    return ParsedExecutionResult {
+                        disposition: ResultDisposition::IndeterminateUnverified,
+                        compatibility: CompatibilityState::Degraded,
+                        summary: format!(
+                            "Antigravity returned conversation '{actual_sid}' instead of requested '{req_sid}'; refusing silent session substitution."
+                        ),
+                        confirmed_model,
+                        session_id: session_id.clone(),
+                        output_json: Some(obj.to_string()),
+                        usage,
+                        error_code: Some("session_mismatch".to_string()),
+                        error_message: Some(format!(
+                            "Requested session '{req_sid}', but upstream reported '{actual_sid}'."
+                        )),
+                        diagnostics: vec![],
+                        recovery_guidance: Some(
+                            "Verify conversation history before continuing.".to_string(),
+                        ),
+                        side_effects_possible: true,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        // 7. Reject silent model substitution whenever upstream reports a different model than requested.
+        let mut diagnostics = Vec::new();
+        if let Some(req_model) = normalize_explicit_model(raw.requested_model.as_deref()) {
+            match confirmed_model.as_deref() {
+                Some(actual_model) if !models_match(&req_model, actual_model) => {
+                    return ParsedExecutionResult {
+                        disposition: ResultDisposition::IndeterminateUnverified,
+                        compatibility: CompatibilityState::Degraded,
+                        summary: format!(
+                            "Antigravity reported model '{actual_model}' instead of requested '{req_model}'; refusing silent model substitution."
+                        ),
+                        confirmed_model: confirmed_model.clone(),
+                        session_id,
+                        output_json: Some(obj.to_string()),
+                        usage,
+                        error_code: Some("model_mismatch".to_string()),
+                        error_message: Some(format!(
+                            "Requested model '{req_model}', but Antigravity reported '{actual_model}'."
+                        )),
+                        diagnostics: vec![],
+                        recovery_guidance: Some(
+                            "Verify model policy and inspect workspace state before retrying."
+                                .to_string(),
+                        ),
+                        side_effects_possible: true,
+                    };
+                }
+                None => {
+                    diagnostics.push(format!(
+                        "Requested model '{req_model}' was passed via --model; Antigravity JSON omitted explicit model confirmation."
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let denied_actions = extract_agy_denied_actions(&doc_scan.documents);
+        if !denied_actions.is_empty() {
+            let joined = denied_actions.join(", ");
+            diagnostics.push(format!("denied_actions={joined}"));
+            if response_text.is_none() {
+                let turns = obj.get("num_turns").and_then(Value::as_u64).unwrap_or(1);
                 return ParsedExecutionResult {
-                    disposition: ResultDisposition::IndeterminateUnverified,
-                    compatibility: CompatibilityState::Degraded,
-                    summary: format!(
-                        "Antigravity returned conversation '{actual_sid}' instead of requested '{req_sid}'; refusing silent session substitution."
+                    disposition: ResultDisposition::VerifiedFailure,
+                    compatibility: CompatibilityState::Verified,
+                    summary: truncate_chars(
+                        &format!("Antigravity task blocked by denied action(s): {joined}"),
+                        400,
                     ),
                     confirmed_model,
-                    session_id: session_id.clone(),
+                    session_id,
                     output_json: Some(obj.to_string()),
                     usage,
-                    error_code: Some("session_mismatch".to_string()),
+                    error_code: Some("agy_action_denied".to_string()),
                     error_message: Some(format!(
-                        "Requested session '{req_sid}', but upstream reported '{actual_sid}'."
+                        "Antigravity exited with status SUCCESS but returned an empty response because required action(s) were denied by agy policy: {joined}"
                     )),
-                    diagnostics: vec![],
+                    diagnostics,
                     recovery_guidance: Some(
-                        "Verify conversation history before continuing.".to_string(),
+                        "Adjust the prompt so it does not require disallowed shell/edit tools in read-only plan mode, or re-run with explicit workspace write permissions if authorized."
+                            .to_string(),
                     ),
-                    side_effects_possible: true,
+                    side_effects_possible: turns > 1,
                 };
             }
         }
@@ -1112,7 +1395,7 @@ impl AgentAdapter for AntigravityWasmAdapter {
             usage,
             error_code: None,
             error_message: None,
-            diagnostics: vec![],
+            diagnostics,
             recovery_guidance: None,
             side_effects_possible: false,
         }
@@ -1129,31 +1412,417 @@ impl AgentAdapter for AntigravityWasmAdapter {
             ),
         }
     }
-}
 
-/// Parses an Antigravity JSON object from stdout, tolerating leading/trailing non-JSON banner lines.
-fn parse_agy_json_payload(clean_out: &str) -> Option<Value> {
-    let trimmed = clean_out.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if v.is_object() {
-            return Some(v);
+    fn describe_terminal_profile(&self) -> TerminalProfile {
+        TerminalProfile {
+            install: InstallMetadata {
+                display_name: "Antigravity CLI".to_string(),
+                official_url: Some("https://antigravity.google".to_string()),
+                default_install_command: Some(
+                    "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string(),
+                ),
+                install_command_by_os: vec![],
+                ready_detail: Some("Ready for Antigravity agent sessions".to_string()),
+                missing_detail: Some(
+                    "Optional — install agy to enable Antigravity agent sessions".to_string(),
+                ),
+            },
+            branding: UiBranding {
+                icon_svg: None,
+                accent_color_hex: Some("#4285F4".to_string()),
+            },
+            match_binaries: vec!["agy".to_string(), "antigravity".to_string()],
+            match_subcommands: vec![],
+            exclude_subcommands: AGY_EXCLUDED_SUBCOMMANDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            launch_args: vec![],
+            resume_args: vec!["-c".to_string()],
+            resume_with_id_args: vec!["--conversation".to_string(), "{session_id}".to_string()],
+            chat_ask_args: vec!["-p".to_string(), "{prompt}".to_string()],
+            chat_model_args: vec!["--model".to_string(), "{model}".to_string()],
+            chat_model_before_prompt: true,
+            interactive_tui: true,
+            supports_session_delete: false,
         }
     }
-    // Fallback: locate the last JSON object line when upstream emits a non-JSON preamble.
-    for line in trimmed.lines().rev() {
-        let l = line.trim();
-        if l.starts_with('{') && l.ends_with('}') {
-            if let Ok(v) = serde_json::from_str::<Value>(l) {
-                if v.is_object() {
-                    return Some(v);
+
+    fn match_terminal_command(&self, argv: &[String]) -> Option<MatchedTerminalCommand> {
+        let first = argv.first()?;
+        let stem = normalize_binary_stem(first);
+        if stem != "agy" && stem != "antigravity" {
+            return None;
+        }
+        let rest = &argv[1..];
+        let mut model: Option<String> = None;
+        let mut session_id: Option<String> = None;
+        let mut prompt: Option<String> = None;
+        let mut is_print_mode = false;
+        let mut idx = 0usize;
+
+        while idx < rest.len() {
+            let tok = rest[idx].as_str();
+            if matches!(tok, "-h" | "--help" | "-V" | "--version") {
+                return None;
+            }
+            if matches!(tok, "-m" | "--model") {
+                if let Some(val) = rest.get(idx + 1) {
+                    model = Some(val.clone());
+                }
+                idx += 2;
+                continue;
+            }
+            if let Some(val) = tok.strip_prefix("--model=") {
+                if !val.trim().is_empty() {
+                    model = Some(val.trim().to_string());
+                }
+                idx += 1;
+                continue;
+            }
+            if tok == "--conversation" {
+                if let Some(val) = rest.get(idx + 1) {
+                    if is_safe_session_id(val) {
+                        session_id = Some(val.clone());
+                    }
+                }
+                idx += 2;
+                continue;
+            }
+            if let Some(val) = tok.strip_prefix("--conversation=") {
+                if is_safe_session_id(val) {
+                    session_id = Some(val.to_string());
+                }
+                idx += 1;
+                continue;
+            }
+            if matches!(tok, "-p" | "--print") {
+                is_print_mode = true;
+                if let Some(val) = rest.get(idx + 1) {
+                    prompt = Some(truncate_chars(val.trim(), 200));
+                }
+                idx += 2;
+                continue;
+            }
+            if let Some(val) = tok.strip_prefix("--print=") {
+                is_print_mode = true;
+                if !val.trim().is_empty() {
+                    prompt = Some(truncate_chars(val.trim(), 200));
+                }
+                idx += 1;
+                continue;
+            }
+            if matches!(tok, "--output-format" | "--mode") {
+                idx += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            if AGY_EXCLUDED_SUBCOMMANDS
+                .iter()
+                .any(|sub| sub.eq_ignore_ascii_case(tok))
+            {
+                return None;
+            }
+            if prompt.is_none() {
+                prompt = Some(truncate_chars(tok.trim(), 200));
+            }
+            idx += 1;
+        }
+
+        Some(MatchedTerminalCommand {
+            is_agent_session: true,
+            is_interactive: !is_print_mode,
+            model,
+            session_id,
+            prompt_preview: prompt.filter(|s| !s.is_empty()),
+        })
+    }
+
+    fn extract_session_id(&self, output_chunk: &str) -> Option<String> {
+        let cleaned = strip_ansi_and_spinners(output_chunk);
+        for line in cleaned.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some(id) = val
+                        .get("conversation_id")
+                        .or_else(|| val.get("session_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| is_safe_session_id(s))
+                    {
+                        return Some(id.to_string());
+                    }
                 }
             }
         }
+        let lower = cleaned.to_ascii_lowercase();
+        for prefix in [
+            "--conversation=",
+            "--conversation ",
+            "conversation_id:",
+            "conversation id:",
+        ] {
+            if let Some(pos) = lower.rfind(prefix) {
+                let start = pos + prefix.len();
+                let token: String = cleaned[start..]
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                    .collect();
+                if !token.is_empty() && is_safe_session_id(&token) {
+                    return Some(token);
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_transcript(&self, lines: &[String]) -> Option<ParsedTranscript> {
+        let joined = lines.join("\n");
+        let scan = parse_agy_json_documents(&joined);
+        if scan.documents.is_empty() {
+            return None;
+        }
+        let mut thinking_parts = Vec::new();
+        let mut answer_lines = Vec::new();
+        for doc in &scan.documents {
+            if let Some(t) = doc
+                .get("thinking")
+                .or_else(|| doc.get("reasoning"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                thinking_parts.push(t.to_string());
+            }
+            if let Some(r) = doc
+                .get("response")
+                .or_else(|| doc.get("result"))
+                .and_then(Value::as_str)
+            {
+                for l in r.lines() {
+                    answer_lines.push(l.to_string());
+                }
+            }
+        }
+        if thinking_parts.is_empty() && answer_lines.is_empty() {
+            return None;
+        }
+        let thinking = (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n"));
+        Some(ParsedTranscript {
+            thinking,
+            answer_lines,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyExecutionPhase {
+    NotStarted,
+    FinalResponse,
+    TerminalSuccess,
+    TerminalFailure,
+    Indeterminate,
+}
+
+impl AgyExecutionPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::FinalResponse => "final_response",
+            Self::TerminalSuccess => "terminal_success",
+            Self::TerminalFailure => "terminal_failure",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+}
+
+const AGY_EXCLUDED_SUBCOMMANDS: &[&str] = &[
+    "login",
+    "logout",
+    "models",
+    "help",
+    "version",
+    "update",
+    "doctor",
+    "auth",
+    "completion",
+];
+
+fn normalize_binary_stem(token: &str) -> String {
+    let base = token
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token)
+        .trim_matches('"')
+        .trim_matches('\'');
+    let lower = base.to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower)
+        .to_string()
+}
+
+fn is_agy_ok_status(s: &str) -> bool {
+    s.eq_ignore_ascii_case("success")
+        || s.eq_ignore_ascii_case("completed")
+        || s.eq_ignore_ascii_case("ok")
+}
+
+fn extract_agy_denied_actions(docs: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for doc in docs {
+        let Some(arr) = doc.get("denied_actions").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            let formatted = match item {
+                Value::String(s) if !s.trim().is_empty() => scrub_secrets(s.trim()),
+                Value::Object(map) => {
+                    let display = map
+                        .get("display_name")
+                        .or_else(|| map.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let action = map
+                        .get("action")
+                        .or_else(|| map.get("tool"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (display, action) {
+                        (Some(d), Some(a)) if !d.eq_ignore_ascii_case(a) => {
+                            format!("{} ({})", scrub_secrets(d), scrub_secrets(a))
+                        }
+                        (Some(d), _) => scrub_secrets(d),
+                        (None, Some(a)) => scrub_secrets(a),
+                        (None, None) => truncate_chars(&scrub_secrets(&item.to_string()), 80),
+                    }
+                }
+                other if !other.is_null() => truncate_chars(&scrub_secrets(&other.to_string()), 80),
+                _ => continue,
+            };
+            if !formatted.is_empty() && !out.contains(&formatted) {
+                out.push(formatted);
+            }
+            if out.len() >= 16 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn extract_agy_structured_error(doc: &Value) -> Option<String> {
+    if let Some(err) = doc.get("error") {
+        match err {
+            Value::Null | Value::Bool(false) => {}
+            Value::Bool(true) => {
+                return Some("Antigravity reported `error: true`".to_string());
+            }
+            Value::String(s) if !s.trim().is_empty() => {
+                return Some(scrub_secrets(s.trim()));
+            }
+            Value::Object(map) if !map.is_empty() => {
+                let msg = map
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| map.get("detail").and_then(Value::as_str))
+                    .or_else(|| map.get("code").and_then(Value::as_str))
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| Value::Object(map.clone()).to_string());
+                return Some(scrub_secrets(&msg));
+            }
+            Value::Array(arr) if !arr.is_empty() => {
+                return Some(scrub_secrets(&Value::Array(arr.clone()).to_string()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(arr) = doc.get("errors").and_then(Value::as_array) {
+        if !arr.is_empty() {
+            return Some(scrub_secrets(&Value::Array(arr.clone()).to_string()));
+        }
     }
     None
+}
+
+struct AgyDocumentScan {
+    documents: Vec<Value>,
+    malformed_json: bool,
+}
+
+/// Scans Antigravity stdout for JSON object document(s), tolerating harmless non-JSON leading
+/// preamble banners while failing closed on partial/malformed JSON or trailing corruption.
+fn parse_agy_json_documents(clean_out: &str) -> AgyDocumentScan {
+    let trimmed = clean_out.trim();
+    if trimmed.is_empty() {
+        return AgyDocumentScan {
+            documents: Vec::new(),
+            malformed_json: false,
+        };
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return AgyDocumentScan {
+                documents: vec![v],
+                malformed_json: false,
+            };
+        }
+        return AgyDocumentScan {
+            documents: Vec::new(),
+            malformed_json: true,
+        };
+    }
+
+    let mut documents = Vec::new();
+    let mut malformed_json = false;
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let l = lines[idx].trim();
+        if l.is_empty() {
+            idx += 1;
+            continue;
+        }
+        if l.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(l) {
+                if v.is_object() {
+                    documents.push(v);
+                    idx += 1;
+                    continue;
+                }
+            }
+            // Also try parsing from this `{` through the remainder as a pretty-printed multi-line object.
+            let remainder = lines[idx..].join("\n");
+            if let Ok(v) = serde_json::from_str::<Value>(remainder.trim()) {
+                if v.is_object() {
+                    documents.push(v);
+                    break;
+                }
+            }
+            malformed_json = true;
+            break;
+        } else if l.starts_with('[') || !documents.is_empty() {
+            malformed_json = true;
+            break;
+        }
+        // Harmless non-JSON leading preamble line before the first JSON object.
+        idx += 1;
+    }
+
+    AgyDocumentScan {
+        documents,
+        malformed_json,
+    }
 }
 
 export_agent_adapter!(AntigravityWasmAdapter);
@@ -1298,6 +1967,7 @@ mod tests {
             duration_ms: 420,
             requested_model: Some("gemini-4-neon-low".into()),
             requested_session_id: None,
+            ..Default::default()
         });
         assert_eq!(res.disposition, ResultDisposition::VerifiedSuccess);
         assert_eq!(res.summary, "WORMHOLE-AGY-OK");
@@ -1320,6 +1990,7 @@ mod tests {
             duration_ms: 100,
             requested_model: None,
             requested_session_id: None,
+            ..Default::default()
         });
         assert_eq!(
             truncated.disposition,
@@ -1337,6 +2008,7 @@ mod tests {
             duration_ms: 100,
             requested_model: None,
             requested_session_id: None,
+            ..Default::default()
         });
         assert_eq!(
             missing_fields.disposition,

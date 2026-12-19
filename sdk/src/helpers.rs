@@ -288,3 +288,19 @@ pub fn normalize_explicit_model(model: Option<&str>) -> Option<String> {
         })
         .map(ToString::to_string)
 }
+
+/// Returns true when `stdout`/`stderr` contains a host output-truncation sentinel marker
+/// (such as `[truncated 4096 bytes]`), providing defense-in-depth alongside explicit WIT
+/// `stdout_truncated` / `stderr_truncated` booleans.
+pub fn has_truncation_marker(text: &str) -> bool {
+    text.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("[truncated ") && t.ends_with(" bytes]")
+    })
+}
+
+/// Compares a requested model against an upstream-confirmed model using conservative case-insensitive
+/// exact matching (after trimming whitespace).
+pub fn models_match(requested: &str, confirmed: &str) -> bool {
+    requested.trim().eq_ignore_ascii_case(confirmed.trim())
+}

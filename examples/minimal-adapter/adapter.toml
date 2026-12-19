@@ -5,9 +5,9 @@ id = "community.minimal-example"
 agent_id = "minimal-example"
 aliases = []
 display_name = "Minimal Example Agent"
-description = "Minimal community WASI 0.2 agent adapter demonstrating the public rippflow:agent-adapter@1.0.0 contract"
-version = "0.1.0"
-contract_version = "1.0.0"
+description = "Minimal community WASI 0.2 agent adapter demonstrating the public rippflow:agent-adapter@1.1.0 contract"
+version = "0.2.0"
+contract_version = "1.1.0"
 compatible_host_versions = ">=0.1.4, <2.0.0"
 supported_upstream_versions = ">=0.1.0, <2.0.0"
 tested_upstream_versions = ["1.0.0"]

@@ -58,6 +58,7 @@ fn recorded_fixture_app_server_pagination_and_exec_ndjson() {
         duration_ms: 5208,
         requested_model: Some("gpt-6.3-astra".into()),
         requested_session_id: None,
+        ..Default::default()
     });
     assert_eq!(parsed.disposition, ResultDisposition::VerifiedSuccess);
     assert_eq!(parsed.summary, "WORMHOLE-CODEX-OK");
@@ -81,6 +82,7 @@ fn recorded_fixture_stream_failure_and_schema_drift() {
         duration_ms: 120,
         requested_model: None,
         requested_session_id: None,
+        ..Default::default()
     });
     assert_eq!(failed.disposition, ResultDisposition::VerifiedFailure);
 
@@ -94,6 +96,7 @@ fn recorded_fixture_stream_failure_and_schema_drift() {
         duration_ms: 120,
         requested_model: None,
         requested_session_id: None,
+        ..Default::default()
     });
     assert_eq!(
         drift.disposition,
@@ -178,4 +181,8 @@ fn codex_flag_removal_auth_expiry_and_session_safety() {
     assert!(ok.args.contains(&"resume".to_string()));
     assert!(ok.args.contains(&"--skip-git-repo-check".to_string()));
     assert!(ok.args.contains(&"thread_example_001".to_string()));
+    assert!(ok.args.contains(&"sandbox_mode=\"read-only\"".to_string()));
+    assert!(ok
+        .args
+        .contains(&"sandbox_workspace_write.network_access=false".to_string()));
 }

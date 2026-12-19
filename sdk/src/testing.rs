@@ -6,6 +6,8 @@ use crate::HostApi;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
+type JsonRpcScriptMap = BTreeMap<(String, Vec<String>), VecDeque<String>>;
+
 /// Scripted in-memory host mock enabling pure-Rust unit and fixture regression tests
 /// without touching the host OS, filesystem, environment, or network.
 #[derive(Default)]
@@ -14,7 +16,7 @@ pub struct MockHost {
     pub executables: BTreeMap<String, ExecutableProbe>,
     pub app_bundles: BTreeSet<String>,
     pub probe_responses: Mutex<BTreeMap<(String, Vec<String>), ProbeCommandResponse>>,
-    pub jsonrpc_scripts: Mutex<BTreeMap<(String, Vec<String>), VecDeque<String>>>,
+    pub jsonrpc_scripts: Mutex<JsonRpcScriptMap>,
     pub jsonrpc_sessions: Mutex<BTreeMap<u64, VecDeque<String>>>,
     pub jsonrpc_sent: Mutex<Vec<(u64, String)>>,
     pub next_session_id: Mutex<u64>,

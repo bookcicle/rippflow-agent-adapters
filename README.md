@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-Open-source repository containing the versioned **WASI 0.2 / WebAssembly Component Model** adapter contract (`rippflow:agent-adapter@1.0.0`), public Rust SDK, conformance & security test harness, signing/registry tooling, community example adapter, and the **two officially maintained Rippflow agent adapters**:
+Open-source repository containing the versioned **WASI 0.2 / WebAssembly Component Model** adapter contracts (`rippflow:agent-adapter@1.0.0` and `@1.1.0`), public Rust SDK, standalone conformance & real-binary compatibility harness, Ed25519 trust-root/registry tooling, community example adapter, and the **two officially maintained Rippflow agent adapters**:
 
 | Adapter ID | Agent | Publisher | Status |
 | --- | --- | --- | --- |
@@ -13,7 +13,7 @@ Open-source repository containing the versioned **WASI 0.2 / WebAssembly Compone
 
 ## Architecture
 
-Every agent adapter is a portable **WASI 0.2 WebAssembly Component** (`.wasm`) implementing `world agent-adapter` (`wit/rippflow-agent-adapter-1.0.0.wit`).
+Every agent adapter is a portable **WASI 0.2 WebAssembly Component** (`.wasm`) implementing `world agent-adapter` (`wit/rippflow-agent-adapter-1.1.0.wit`, backward compatible with `1.0.0`).
 
 - **Rippflow Core Owns:** Adapter lifecycle, Ed25519 signature & SHA-256 verification, versioned atomic storage & rollback, Wormhole transport & PQC E2EE, identity/authorization/approvals, OS sandboxing (`PreparedWorkspaceSandbox`), subprocess execution, resource limits, secret redaction, audit logging, and CLI/MCP/Studio UX.
 - **Agent Adapters Own:** Vendor-specific executable & version detection, upstream compatibility probing, authentication interpretation, model catalog normalization, CLI argument construction, progress/result parsing, strict completion evidence verification, and recorded compatibility fixtures.
@@ -27,8 +27,8 @@ rippflow-agent-adapters/
 │   ├── agy/                  # Official Google Antigravity CLI adapter
 │   └── codex/                # Official OpenAI Codex CLI adapter
 ├── sdk/                      # Public Apache-2.0 Rust SDK + MockHost testing harness
-├── wit/                      # Canonical versioned WIT contract (1.0.0)
-├── conformance/              # Standalone Wasmtime WASI 0.2 conformance & security runner
+├── wit/                      # Canonical versioned WIT contracts (1.0.0 & 1.1.0)
+├── conformance/              # Standalone Wasmtime conformance & real-binary probe runner
 ├── examples/
 │   └── minimal-adapter/      # Working community adapter using only public SDK & WIT
 ├── registry/                 # Manifest validator, Ed25519 signing, and registry index CLI
