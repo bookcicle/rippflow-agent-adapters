@@ -194,3 +194,49 @@ fn p0_1_agy_valid_terminal_success_with_unknown_fields_and_harmless_banner_succe
     assert_eq!(res.confirmed_model.as_deref(), Some("gemini-4-neon-low"));
     assert_eq!(res.session_id.as_deref(), Some("conv-42"));
 }
+
+#[test]
+fn p0_1_agy_denied_actions_with_empty_response_is_verified_failure() {
+    let stdout = r#"{"conversation_id":"fd9199f9-1083-4de0-aca7-5e0dd6f73b43","denied_actions":[{"action":"command","display_name":"Bash"}],"duration_seconds":4.37,"num_turns":1,"response":"","status":"SUCCESS","usage":{"input_tokens":14670,"output_tokens":287}}"#;
+    let res = AntigravityWasmAdapter.parse_result(&raw_exec(
+        Some(0),
+        stdout,
+        "",
+        false,
+        false,
+        Some("gemini-4-neon-low"),
+        None,
+    ));
+    assert_eq!(
+        res.disposition,
+        ResultDisposition::VerifiedFailure,
+        "agy status=SUCCESS with empty response and denied_actions MUST NOT be VerifiedSuccess: {res:?}"
+    );
+    assert_eq!(res.error_code.as_deref(), Some("agy_action_denied"));
+    assert!(res.summary.contains("Bash (command)"));
+    assert!(!res.side_effects_possible);
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| d.contains("denied_actions=Bash (command)")));
+}
+
+#[test]
+fn p0_1_agy_denied_actions_with_nonempty_response_succeeds_with_diagnostics() {
+    let stdout = r#"{"conversation_id":"conv-ok","denied_actions":[{"action":"command","display_name":"Bash"}],"num_turns":2,"response":"Answered without running Bash.","status":"SUCCESS","usage":{"input_tokens":100,"output_tokens":25}}"#;
+    let res = AntigravityWasmAdapter.parse_result(&raw_exec(
+        Some(0),
+        stdout,
+        "",
+        false,
+        false,
+        Some("gemini-4-neon-low"),
+        None,
+    ));
+    assert_eq!(res.disposition, ResultDisposition::VerifiedSuccess);
+    assert_eq!(res.summary, "Answered without running Bash.");
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| d.contains("denied_actions=Bash (command)")));
+}

@@ -37,7 +37,7 @@ use std::collections::HashSet;
 pub const ADAPTER_ID: &str = "official.agy";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_UPSTREAM_RANGE: &str = ">=1.0.0, <2.0.0";
-pub const TESTED_UPSTREAM_VERSIONS: &[&str] = &["1.6.0"];
+pub const TESTED_UPSTREAM_VERSIONS: &[&str] = &["1.6.0", "1.6.1"];
 
 #[derive(Default)]
 pub struct AntigravityWasmAdapter;
@@ -1349,6 +1349,37 @@ impl AgentAdapter for AntigravityWasmAdapter {
             }
         }
 
+        let denied_actions = extract_agy_denied_actions(&doc_scan.documents);
+        if !denied_actions.is_empty() {
+            let joined = denied_actions.join(", ");
+            diagnostics.push(format!("denied_actions={joined}"));
+            if response_text.is_none() {
+                let turns = obj.get("num_turns").and_then(Value::as_u64).unwrap_or(1);
+                return ParsedExecutionResult {
+                    disposition: ResultDisposition::VerifiedFailure,
+                    compatibility: CompatibilityState::Verified,
+                    summary: truncate_chars(
+                        &format!("Antigravity task blocked by denied action(s): {joined}"),
+                        400,
+                    ),
+                    confirmed_model,
+                    session_id,
+                    output_json: Some(obj.to_string()),
+                    usage,
+                    error_code: Some("agy_action_denied".to_string()),
+                    error_message: Some(format!(
+                        "Antigravity exited with status SUCCESS but returned an empty response because required action(s) were denied by agy policy: {joined}"
+                    )),
+                    diagnostics,
+                    recovery_guidance: Some(
+                        "Adjust the prompt so it does not require disallowed shell/edit tools in read-only plan mode, or re-run with explicit workspace write permissions if authorized."
+                            .to_string(),
+                    ),
+                    side_effects_possible: turns > 1,
+                };
+            }
+        }
+
         let summary = response_text
             .as_deref()
             .map(|s| truncate_chars(s, 400))
@@ -1642,6 +1673,51 @@ fn is_agy_ok_status(s: &str) -> bool {
     s.eq_ignore_ascii_case("success")
         || s.eq_ignore_ascii_case("completed")
         || s.eq_ignore_ascii_case("ok")
+}
+
+fn extract_agy_denied_actions(docs: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for doc in docs {
+        let Some(arr) = doc.get("denied_actions").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            let formatted = match item {
+                Value::String(s) if !s.trim().is_empty() => scrub_secrets(s.trim()),
+                Value::Object(map) => {
+                    let display = map
+                        .get("display_name")
+                        .or_else(|| map.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let action = map
+                        .get("action")
+                        .or_else(|| map.get("tool"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (display, action) {
+                        (Some(d), Some(a)) if !d.eq_ignore_ascii_case(a) => {
+                            format!("{} ({})", scrub_secrets(d), scrub_secrets(a))
+                        }
+                        (Some(d), _) => scrub_secrets(d),
+                        (None, Some(a)) => scrub_secrets(a),
+                        (None, None) => truncate_chars(&scrub_secrets(&item.to_string()), 80),
+                    }
+                }
+                other if !other.is_null() => truncate_chars(&scrub_secrets(&other.to_string()), 80),
+                _ => continue,
+            };
+            if !formatted.is_empty() && !out.contains(&formatted) {
+                out.push(formatted);
+            }
+            if out.len() >= 16 {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 fn extract_agy_structured_error(doc: &Value) -> Option<String> {

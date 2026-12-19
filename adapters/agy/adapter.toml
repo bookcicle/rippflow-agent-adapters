@@ -6,11 +6,11 @@ agent_id = "antigravity"
 aliases = ["agy"]
 display_name = "Google Antigravity CLI"
 description = "Official Rippflow adapter for Google Antigravity CLI (agy) with Desktop IDE handoff fallback"
-version = "0.2.0"
+version = "0.2.1"
 contract_version = "1.1.0"
 compatible_host_versions = ">=0.1.4, <2.0.0"
 supported_upstream_versions = ">=1.0.0, <2.0.0"
-tested_upstream_versions = ["1.6.0"]
+tested_upstream_versions = ["1.6.0", "1.6.1"]
 platforms = [
     "macos-arm64",
     "macos-x86_64",
