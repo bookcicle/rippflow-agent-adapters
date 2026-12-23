@@ -9,6 +9,7 @@ import tempfile
 import tomllib
 
 PREFIX = "rippflow-agent-adapters/v1"
+ORIGIN_PREFIX = "prod/" + PREFIX
 BASE = "https://images.bookcicle.com/" + PREFIX
 
 
@@ -71,7 +72,7 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         file = Path(work) / "object"
         def command(op, key):
-            return ["aws", "s3api", op, "--bucket", bucket, "--key", PREFIX + "/" + key, "--output", "json"]
+            return ["aws", "s3api", op, "--bucket", bucket, "--key", ORIGIN_PREFIX + "/" + key, "--output", "json"]
 
         def get(key):
             result = subprocess.run(command("get-object", key) + [str(file)], capture_output=True, text=True)

@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from publish_channel import BASE, digest, publish
+from publish_channel import BASE, ORIGIN_PREFIX, digest, publish
 
 
 class Publication(unittest.TestCase):
@@ -36,6 +36,10 @@ class Publication(unittest.TestCase):
 
     def send(self, predecessor="bootstrap"):
         publish(self.root, "codex", "stable", "3", predecessor, self.objects.get, self.put)
+
+    def test_cloudfront_origin_path_is_not_in_public_urls(self):
+        self.assertEqual(ORIGIN_PREFIX, "prod/rippflow-agent-adapters/v1")
+        self.assertEqual(BASE, "https://images.bookcicle.com/rippflow-agent-adapters/v1")
 
     def test_create_and_replay(self):
         self.send()
