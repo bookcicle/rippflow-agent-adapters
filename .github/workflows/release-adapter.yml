@@ -52,6 +52,7 @@ jobs:
   build-conformance-and-sign:
     name: Build, Verify Conformance, Sign & Attest (${{ inputs.adapter }} / ${{ inputs.channel }})
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
     environment: adapter-release-signing
     outputs:
       predecessor: ${{ steps.base.outputs.sha }}
@@ -76,11 +77,17 @@ jobs:
           WASM="target/wasm32-wasip2/release/rippflow_adapter_${INPUT_ADAPTER}.wasm"
           cargo run -p rippflow-adapter-conformance --target-dir target -- "adapters/${INPUT_ADAPTER}/adapter.toml" "$WASM"
 
+      - name: Authenticate to the protected release signer
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.ADAPTER_SIGN_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 900
       - name: Sign adapter manifest and build channel index (protected signing key)
         shell: bash
         env:
-          SIGNING_KEY_PKCS8_B64: ${{ secrets.ADAPTER_RELEASE_ED25519_PKCS8_B64 }}
-          SIGNING_KEY_ID: ${{ secrets.ADAPTER_RELEASE_KEY_ID }}
+          SIGNING_SECRET_ID: ${{ vars.ADAPTER_SIGNING_SECRET_ID }}
+          SIGNING_KEY_ID: ${{ vars.ADAPTER_RELEASE_KEY_ID }}
           INPUT_ADAPTER: ${{ inputs.adapter }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_BASE_URL: ${{ inputs.registry_base_url }}
@@ -91,10 +98,8 @@ jobs:
           GH_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          if [ -z "${SIGNING_KEY_PKCS8_B64:-}" ] || [ -z "${SIGNING_KEY_ID:-}" ]; then
-            echo "FATAL: Protected environment secrets ADAPTER_RELEASE_ED25519_PKCS8_B64 and ADAPTER_RELEASE_KEY_ID must be configured." >&2
-            exit 1
-          fi
+          test "$SIGNING_KEY_ID" = "rippflow-adapters-ed25519-v2"
+          test -n "$SIGNING_SECRET_ID"
           case "$INPUT_ADAPTER" in
             agy|codex) ;;
             *) echo "FATAL: Invalid adapter '$INPUT_ADAPTER'" >&2; exit 1 ;;
@@ -107,6 +112,10 @@ jobs:
             echo "FATAL: sequence must be a positive integer" >&2
             exit 1
           fi
+          if [[ "$INPUT_CHANNEL" == stable && "$INPUT_SEQUENCE" -le 3 ]]; then
+            echo "Stable sequence must exceed the bundled sequence of 3" >&2
+            exit 1
+          fi
           if [[ "$INPUT_BASE_URL" != https://* ]] || [[ "$INPUT_BASE_URL" == *$'\n'* ]]; then
             echo "FATAL: registry_base_url must be a single-line https:// URL" >&2
             exit 1
@@ -115,10 +124,13 @@ jobs:
           OUT_DIR="$RUNNER_TEMP/release-bundle"
           mkdir -p "$OUT_DIR"
 
-          KEY_FILE="$RUNNER_TEMP/signing.pkcs8"
+          set +x
           umask 077
-          printf '%s' "$SIGNING_KEY_PKCS8_B64" > "$KEY_FILE"
-          trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
+          KEY_FILE=$(mktemp /dev/shm/rippflow-signing.XXXXXXXX)
+          trap 'rm -f -- "$KEY_FILE"' EXIT
+          aws secretsmanager get-secret-value --secret-id "$SIGNING_SECRET_ID" --version-stage AWSCURRENT --query SecretString --output text > "$KEY_FILE"
+          test -s "$KEY_FILE"
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 
           cp "adapters/${INPUT_ADAPTER}/adapter.toml" "$OUT_DIR/adapter.toml"
           cp "$WASM" "$OUT_DIR/adapter.wasm"

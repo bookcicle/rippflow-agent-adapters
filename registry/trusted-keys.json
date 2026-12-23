@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "rootVersion": 1,
-  "issuedAtMs": 1797631413688,
-  "expiresAtMs": 1829167413688,
+  "rootVersion": 2,
+  "issuedAtMs": 1798030859312,
+  "expiresAtMs": 1829566859312,
   "keys": [
     {
       "keyId": "rippflow-adapters-ed25519-v1",
@@ -11,14 +11,22 @@
       "publicKeyBase64": "UV+UDOUFviPEQlK2p90ONMjxun/iPC6d2iwoCdwu4qw=",
       "status": "active",
       "note": "Official Rippflow Agent Adapters Ed25519 verifying key (public key only; private signing keys are never committed to source control)."
+    },
+    {
+      "keyId": "rippflow-adapters-ed25519-v2",
+      "algorithm": "ed25519",
+      "publisherTier": "official",
+      "publicKeyBase64": "E7fHofHfNYkP1NA63Jj6oAYfKz1vVkYaxKBIbqjNCAY=",
+      "status": "active",
+      "note": "Official registry release signer v2. Pinned by the signed desktop update."
     }
   ],
   "revokedKeyIds": [],
   "rootSignatures": [
     {
-      "keyId": "rippflow-adapters-ed25519-v1",
+      "keyId": "rippflow-adapters-ed25519-v2",
       "algorithm": "ed25519",
-      "signatureBase64": "xCUB55ZjtyWku4HHx/5/Wr6hU2ayFd/Kd5m4xf2xczpbkl7OBKW9PsOLINOScPDJJcd2wHLnETt2zOZd03h5BQ=="
+      "signatureBase64": "+BaWxn5hvjRAoQGpwNswh9JiKKzE1Zx3teHJ/e/lY3rphx0EvLKavnKS3jQpV/s1TOjMQUe+fzHNndhl0jf1Bw=="
     }
   ]
 }

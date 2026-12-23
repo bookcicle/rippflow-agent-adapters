@@ -27,6 +27,7 @@ def plan(bundle, adapter, channel, sequence):
     body = (bundle / "index.json").read_bytes()
     index = json.loads(body)
     require(index["channel"] == channel and index["sequence"] == int(sequence), "wrong channel or sequence")
+    require(channel != "stable" or int(sequence) > 3, "stable must advance past bundled sequence 3")
     manifest = (bundle / "adapter.toml").read_bytes()
     info = tomllib.loads(manifest.decode())["adapter"]
     version = info["version"]
@@ -75,10 +76,14 @@ def main():
             return ["aws", "s3api", op, "--bucket", bucket, "--key", ORIGIN_PREFIX + "/" + key, "--output", "json"]
 
         def get(key):
-            result = subprocess.run(command("get-object", key) + [str(file)], capture_output=True, text=True)
-            if result.returncode and "(NoSuchKey)" in result.stderr:
+            # Prefix-restricted ListBucket does not guarantee a 404 on GET.
+            # Establish absence by listing the exact prefix. Never treat a 403 as missing.
+            full = ORIGIN_PREFIX + "/" + key
+            listing = subprocess.check_output(["aws", "s3api", "list-objects-v2", "--bucket", bucket,
+                                               "--prefix", full, "--max-keys", "1", "--no-paginate", "--output", "json"])
+            if not any(row["Key"] == full for row in json.loads(listing).get("Contents", [])):
                 return None
-            result.check_returncode()
+            result = subprocess.run(command("get-object", key) + [str(file)], capture_output=True, text=True, check=True)
             return file.read_bytes(), json.loads(result.stdout)["ETag"]
 
         def put(key, data, mime, etag):

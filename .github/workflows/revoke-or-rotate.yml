@@ -48,22 +48,30 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   issue-signed-security-update:
     name: Issue Signed Security Metadata (${{ inputs.action }})
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
     environment: adapter-release-signing
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
+      - name: Authenticate to the protected release signer
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.ADAPTER_SIGN_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 900
       - name: Produce and verify signed revocation or trust-root bundle
         shell: bash
         env:
-          SIGNING_KEY_PKCS8_B64: ${{ secrets.ADAPTER_RELEASE_ED25519_PKCS8_B64 }}
-          SIGNING_KEY_ID: ${{ secrets.ADAPTER_RELEASE_KEY_ID }}
+          SIGNING_SECRET_ID: ${{ vars.ADAPTER_SIGNING_SECRET_ID }}
+          SIGNING_KEY_ID: ${{ vars.ADAPTER_RELEASE_KEY_ID }}
           INPUT_ACTION: ${{ inputs.action }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_BASE_INDEX_URL: ${{ inputs.base_index_url }}
@@ -74,20 +82,21 @@ jobs:
           INPUT_REASON: ${{ inputs.reason }}
         run: |
           set -euo pipefail
-          if [ -z "${SIGNING_KEY_PKCS8_B64:-}" ] || [ -z "${SIGNING_KEY_ID:-}" ]; then
-            echo "FATAL: Protected signing secrets are required for revocation/key rotation." >&2
-            exit 1
-          fi
+          test "$SIGNING_KEY_ID" = "rippflow-adapters-ed25519-v2"
+          test -n "$SIGNING_SECRET_ID"
           case "$INPUT_CHANNEL" in
             stable|beta|canary) ;;
             *) echo "FATAL: Invalid channel '$INPUT_CHANNEL'" >&2; exit 1 ;;
           esac
           OUT_DIR="$RUNNER_TEMP/security-bundle"
           mkdir -p "$OUT_DIR"
-          KEY_FILE="$RUNNER_TEMP/signing.pkcs8"
+          set +x
           umask 077
-          printf '%s' "$SIGNING_KEY_PKCS8_B64" > "$KEY_FILE"
-          trap 'shred -u "$KEY_FILE" 2>/dev/null || rm -f "$KEY_FILE"' EXIT
+          KEY_FILE=$(mktemp /dev/shm/rippflow-signing.XXXXXXXX)
+          trap 'rm -f -- "$KEY_FILE"' EXIT
+          aws secretsmanager get-secret-value --secret-id "$SIGNING_SECRET_ID" --version-stage AWSCURRENT --query SecretString --output text > "$KEY_FILE"
+          test -s "$KEY_FILE"
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 
           if [ "$INPUT_ACTION" = "sign-trust-root" ]; then
             cp registry/trusted-keys.json "$OUT_DIR/trusted-keys.json"

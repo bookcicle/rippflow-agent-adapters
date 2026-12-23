@@ -23,7 +23,7 @@ class Publication(unittest.TestCase):
             (self.root / name).write_bytes(data)
             release[field+"Sha256"] = digest(data)
             release[field+"Uri"] = BASE + "/" + self.dir + name
-        self.index = {"sequence": 3, "channel": "stable", "adapters": [release]}
+        self.index = {"sequence": 4, "channel": "stable", "adapters": [release]}
         self.write_index()
 
     def write_index(self):
@@ -35,11 +35,18 @@ class Publication(unittest.TestCase):
         self.objects[path] = (data, "new")
 
     def send(self, predecessor="bootstrap"):
-        publish(self.root, "codex", "stable", "3", predecessor, self.objects.get, self.put)
+        publish(self.root, "codex", "stable", "4", predecessor, self.objects.get, self.put)
 
     def test_cloudfront_origin_path_is_not_in_public_urls(self):
         self.assertEqual(ORIGIN_PREFIX, "prod/rippflow-agent-adapters/v1")
         self.assertEqual(BASE, "https://images.bookcicle.com/rippflow-agent-adapters/v1")
+
+    def test_stable_must_advance_past_bundled_index(self):
+        self.index["sequence"] = 3
+        self.write_index()
+        with self.assertRaisesRegex(ValueError, "bundled"):
+            publish(self.root, "codex", "stable", "3", "bootstrap", self.objects.get, self.put)
+        self.assertFalse(self.writes)
 
     def test_create_and_replay(self):
         self.send()
