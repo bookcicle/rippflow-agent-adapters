@@ -8,6 +8,10 @@ name: Release Official Agent Adapter (Protected Signing)
 on:
   workflow_dispatch:
     inputs:
+      publish:
+        description: "Publish verified bundle to the official channel after protected approval"
+        type: boolean
+        default: false
       adapter:
         description: "Official adapter to build and sign"
         type: choice
@@ -49,6 +53,8 @@ jobs:
     name: Build, Verify Conformance, Sign & Attest (${{ inputs.adapter }} / ${{ inputs.channel }})
     runs-on: ubuntu-latest
     environment: adapter-release-signing
+    outputs:
+      predecessor: ${{ steps.base.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -156,6 +162,19 @@ jobs:
           cargo run -p rippflow-adapter-registry --target-dir target -- \
             verify-index "$OUT_DIR/index.json" registry/trusted-keys.json --channel "$INPUT_CHANNEL"
 
+      - name: Record the verified predecessor for conditional publication
+        id: base
+        shell: bash
+        env:
+          BASE_INDEX: ${{ inputs.base_index_url }}
+        run: |
+          set -euo pipefail
+          if [[ "$BASE_INDEX" == bootstrap ]]; then
+            echo "sha=bootstrap" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$(sha256sum "$RUNNER_TEMP/base-index.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Generate GitHub build provenance attestation
         uses: actions/attest-build-provenance@v2
         with:
@@ -166,3 +185,34 @@ jobs:
         with:
           name: signed-adapter-${{ inputs.adapter }}-${{ inputs.channel }}-seq-${{ inputs.sequence }}
           path: ${{ runner.temp }}/release-bundle
+
+  publish:
+    needs: build-conformance-and-sign
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    environment: adapter-registry-publication
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ADAPTER: ${{ inputs.adapter }}
+      CHANNEL: ${{ inputs.channel }}
+      SEQUENCE: ${{ inputs.sequence }}
+      PREDECESSOR: ${{ needs.build-conformance-and-sign.outputs.predecessor }}
+      REGISTRY_BUCKET: ${{ vars.ADAPTER_REGISTRY_BUCKET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-adapter-${{ inputs.adapter }}-${{ inputs.channel }}-seq-${{ inputs.sequence }}
+          path: bundle
+      - name: Verify the signed channel before requesting publication credentials
+        run: |
+          cargo run --locked -p rippflow-adapter-registry -- verify-index bundle/index.json registry/trusted-keys.json --channel "$CHANNEL"
+          python3 -m unittest discover -s scripts -p 'test_publish_channel.py'
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.ADAPTER_PUBLISH_ROLE_ARN }}
+          aws-region: ${{ vars.ADAPTER_REGISTRY_REGION }}
+      - name: Publish immutable files then conditionally advance channel
+        run: python3 scripts/publish_channel.py
