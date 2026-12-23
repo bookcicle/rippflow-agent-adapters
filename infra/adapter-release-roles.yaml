@@ -1,0 +1,78 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Scoped release roles for protected Rippflow adapter environments
+Parameters:
+  SigningSecretArn:
+    Type: String
+    AllowedPattern: 'arn:aws:secretsmanager:us-east-1:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}'
+Resources:
+  Signer:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: rippflow-agent-adapters-signing
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:bookcicle/rippflow-agent-adapters:environment:adapter-release-signing
+      Policies:
+        - PolicyName: ReadSingleSigningKey
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref SigningSecretArn
+  Publisher:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: rippflow-agent-adapters-publication
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:bookcicle/rippflow-agent-adapters:environment:adapter-registry-publication
+      Policies:
+        - PolicyName: PublishRegistryOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: arn:aws:s3:::bookcicle-public
+                Condition:
+                  StringLike:
+                    s3:prefix: prod/rippflow-agent-adapters/v1/*
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: arn:aws:s3:::bookcicle-public/prod/rippflow-agent-adapters/v1/*
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - arn:aws:s3:::bookcicle-public/prod/rippflow-agent-adapters/v1/adapters/*
+                  - arn:aws:s3:::bookcicle-public/prod/rippflow-agent-adapters/v1/channels/*/index.json
+                Condition:
+                  StringEquals:
+                    s3:if-none-match: '*'
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: arn:aws:s3:::bookcicle-public/prod/rippflow-agent-adapters/v1/channels/*/index.json
+                Condition:
+                  'Null':
+                    s3:if-match: 'false'
+Outputs:
+  SigningRoleArn:
+    Value: !GetAtt Signer.Arn
+  PublicationRoleArn:
+    Value: !GetAtt Publisher.Arn

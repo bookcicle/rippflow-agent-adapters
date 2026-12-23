@@ -15,6 +15,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Test channel publication without cloud access
+        run: python3 -m unittest discover -s scripts -p test_publish_channel.py
+        if: runner.os == 'Linux'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip2
