@@ -19,7 +19,7 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: repo:bookcicle/rippflow-agent-adapters:environment:adapter-release-signing
+                token.actions.githubusercontent.com:sub: repo:bookcicle@157320401/rippflow-agent-adapters@1502564643:environment:adapter-release-signing
       Policies:
         - PolicyName: ReadSingleSigningKey
           PolicyDocument:
@@ -42,7 +42,7 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: repo:bookcicle/rippflow-agent-adapters:environment:adapter-registry-publication
+                token.actions.githubusercontent.com:sub: repo:bookcicle@157320401/rippflow-agent-adapters@1502564643:environment:adapter-registry-publication
       Policies:
         - PolicyName: PublishRegistryOnly
           PolicyDocument:
