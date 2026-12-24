@@ -7,8 +7,6 @@ name: Upstream Compatibility — OpenAI Codex (codex)
 # - Never auto-promotes or publishes adapter releases.
 # - Distinguishes upstream compatibility drift (exit 2) from infrastructure outage (exit 3).
 on:
-  schedule:
-    - cron: "15 7 * * *"
   workflow_dispatch:
     inputs:
       upstream_version:

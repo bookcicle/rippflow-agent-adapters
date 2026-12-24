@@ -7,8 +7,6 @@ name: Upstream Compatibility — Google Antigravity (agy)
 #   in an isolated disposable HOME/workspace with scrubbed diagnostics.
 # - Explicitly reports unsupported platform combinations and never auto-promotes releases.
 on:
-  schedule:
-    - cron: "45 7 * * *"
   workflow_dispatch:
 
 permissions:

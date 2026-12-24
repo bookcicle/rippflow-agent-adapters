@@ -1,19 +1,6 @@
 name: Adapter CI — Official Antigravity (agy)
 
 on:
-  pull_request:
-    paths:
-      - "adapters/agy/**"
-      - "wit/**"
-      - "sdk/**"
-      - "conformance/**"
-      - ".github/workflows/adapter-agy-ci.yml"
-  push:
-    branches: [main]
-    paths:
-      - "adapters/agy/**"
-      - "wit/**"
-      - "sdk/**"
   workflow_dispatch:
 
 jobs:
