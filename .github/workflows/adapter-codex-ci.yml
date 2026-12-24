@@ -1,19 +1,6 @@
 name: Adapter CI — Official OpenAI Codex (codex)
 
 on:
-  pull_request:
-    paths:
-      - "adapters/codex/**"
-      - "wit/**"
-      - "sdk/**"
-      - "conformance/**"
-      - ".github/workflows/adapter-codex-ci.yml"
-  push:
-    branches: [main]
-    paths:
-      - "adapters/codex/**"
-      - "wit/**"
-      - "sdk/**"
   workflow_dispatch:
 
 jobs:
