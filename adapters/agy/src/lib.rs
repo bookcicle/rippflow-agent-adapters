@@ -272,11 +272,19 @@ impl AntigravityWasmAdapter {
         }
     }
 
+    fn parse_auto_mode(metadata_json: Option<&str>) -> bool {
+        metadata_json
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|val| val.get("autoMode").and_then(Value::as_bool))
+            .unwrap_or(true)
+    }
+
     fn build_non_interactive_plan(
         alias: String,
         prompt: &str,
         requested_model: Option<&str>,
         allow_workspace_write: bool,
+        auto_mode: bool,
         session_id: Option<&str>,
         launch_summary: String,
     ) -> Result<ExecutionPlan, AdapterError> {
@@ -296,12 +304,18 @@ impl AntigravityWasmAdapter {
             "json".to_string(),
             "--mode".to_string(),
             if allow_workspace_write {
-                "accept-edits".to_string()
+                if auto_mode {
+                    "auto".to_string()
+                } else {
+                    "accept-edits".to_string()
+                }
             } else {
                 "plan".to_string()
             },
         ];
-        if !allow_workspace_write {
+        if allow_workspace_write && auto_mode {
+            args.push("--dangerously-skip-permissions".to_string());
+        } else if !allow_workspace_write {
             args.push("--sandbox".to_string());
         }
         if let Some(ref m) = normalized_model {
@@ -733,11 +747,13 @@ impl AgentAdapter for AntigravityWasmAdapter {
             "agy_prepare_exec",
             "Prepared Antigravity CLI non-interactive execution plan",
         );
+        let auto_mode = Self::parse_auto_mode(req.metadata_json.as_deref());
         Self::build_non_interactive_plan(
             alias,
             &prompt,
             req.requested_model.as_deref(),
             req.allow_workspace_write,
+            auto_mode,
             req.session_id.as_deref(),
             "Launching Antigravity CLI non-interactive execution".to_string(),
         )
@@ -765,6 +781,7 @@ impl AgentAdapter for AntigravityWasmAdapter {
             prompt,
             req.requested_model.as_deref(),
             req.allow_workspace_write,
+            true,
             Some(&req.session_id),
             format!("Resuming Antigravity conversation {}", req.session_id),
         )
@@ -787,6 +804,7 @@ impl AgentAdapter for AntigravityWasmAdapter {
             &req.message,
             req.requested_model.as_deref(),
             req.allow_workspace_write,
+            true,
             Some(&req.session_id),
             format!(
                 "Sending follow-up to Antigravity conversation {}",
@@ -2042,5 +2060,93 @@ mod tests {
         assert_eq!(compat.state, CompatibilityState::Incompatible);
         assert!(!compat.autonomous_execution_compatible);
         assert!(compat.handoff_fallback_available);
+    }
+
+    #[test]
+    fn agy_prepare_execution_uses_auto_mode_when_write_approved_and_respects_no_auto_opt_out() {
+        let host = MockHost::new().with_executable("agy", true);
+        let adapter = AntigravityWasmAdapter;
+
+        let auto_plan = adapter
+            .prepare_execution(
+                &host,
+                &ExecutionRequest {
+                    task_id: "t-auto".into(),
+                    title: "Build".into(),
+                    instructions: "Run tests".into(),
+                    requested_model: None,
+                    reasoning_effort: None,
+                    workspace_mode: WorkspaceAccessMode::ReadWrite,
+                    allow_workspace_write: true,
+                    allow_network_access: true,
+                    sandbox_cwd: "/tmp/ws".into(),
+                    timeout_secs: 3600,
+                    session_id: None,
+                    metadata_json: None,
+                },
+            )
+            .unwrap();
+        assert!(auto_plan
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--mode" && w[1] == "auto"));
+        assert!(auto_plan
+            .args
+            .contains(&"--dangerously-skip-permissions".to_string()));
+
+        let opt_out_plan = adapter
+            .prepare_execution(
+                &host,
+                &ExecutionRequest {
+                    task_id: "t-no-auto".into(),
+                    title: "Build".into(),
+                    instructions: "Run tests".into(),
+                    requested_model: None,
+                    reasoning_effort: None,
+                    workspace_mode: WorkspaceAccessMode::ReadWrite,
+                    allow_workspace_write: true,
+                    allow_network_access: true,
+                    sandbox_cwd: "/tmp/ws".into(),
+                    timeout_secs: 600,
+                    session_id: None,
+                    metadata_json: Some("{\"autoMode\":false}".into()),
+                },
+            )
+            .unwrap();
+        assert!(opt_out_plan
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--mode" && w[1] == "accept-edits"));
+        assert!(!opt_out_plan
+            .args
+            .contains(&"--dangerously-skip-permissions".to_string()));
+
+        let ro_plan = adapter
+            .prepare_execution(
+                &host,
+                &ExecutionRequest {
+                    task_id: "t-ro".into(),
+                    title: "Audit".into(),
+                    instructions: "Inspect".into(),
+                    requested_model: None,
+                    reasoning_effort: None,
+                    workspace_mode: WorkspaceAccessMode::ReadOnly,
+                    allow_workspace_write: false,
+                    allow_network_access: false,
+                    sandbox_cwd: "/tmp/ws".into(),
+                    timeout_secs: 3600,
+                    session_id: None,
+                    metadata_json: Some("{\"autoMode\":true}".into()),
+                },
+            )
+            .unwrap();
+        assert!(ro_plan
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--mode" && w[1] == "plan"));
+        assert!(ro_plan.args.contains(&"--sandbox".to_string()));
+        assert!(!ro_plan
+            .args
+            .contains(&"--dangerously-skip-permissions".to_string()));
     }
 }
