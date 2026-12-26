@@ -56,6 +56,25 @@ impl CodexWasmAdapter {
             .unwrap_or(false)
     }
 
+    fn parse_auto_mode(metadata_json: Option<&str>) -> bool {
+        if let Some(flag) = metadata_json
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|val| val.get("autoMode").and_then(Value::as_bool))
+        {
+            return flag;
+        }
+        if let Ok(raw) = std::env::var("RIPPFLOW_WORMHOLE_AUTO_MODE") {
+            let trimmed = raw.trim();
+            if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                return false;
+            }
+            if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                return true;
+            }
+        }
+        true
+    }
+
     fn configured_model_hint(host: &dyn HostApi) -> Option<String> {
         let raw = host
             .read_declared_config("~/.codex/config.toml")
@@ -1534,11 +1553,20 @@ impl AgentAdapter for CodexWasmAdapter {
         }
         let prompt = format!("Task: {}\n\n{}", req.title, req.instructions);
         let requested_model = normalize_explicit_model(req.requested_model.as_deref());
+        let auto_mode = Self::parse_auto_mode(req.metadata_json.as_deref());
 
         let mut args = vec![
             "exec".to_string(),
             "--json".to_string(),
             "--skip-git-repo-check".to_string(),
+            "-c".to_string(),
+            if auto_mode {
+                "approval_policy=\"never\"".to_string()
+            } else {
+                "approval_policy=\"on-request\"".to_string()
+            },
+        ];
+        args.extend([
             "--sandbox".to_string(),
             if req.allow_workspace_write {
                 "workspace-write".to_string()
@@ -1554,7 +1582,7 @@ impl AgentAdapter for CodexWasmAdapter {
                     "false"
                 }
             ),
-        ];
+        ]);
         if let Some(ref m) = requested_model {
             args.push("--model".to_string());
             args.push(m.clone());
@@ -1639,11 +1667,18 @@ impl AgentAdapter for CodexWasmAdapter {
             ));
         }
         let requested_model = normalize_explicit_model(req.requested_model.as_deref());
+        let auto_mode = Self::parse_auto_mode(None);
         let mut args = vec![
             "exec".to_string(),
             "resume".to_string(),
             "--json".to_string(),
             "--skip-git-repo-check".to_string(),
+            "-c".to_string(),
+            if auto_mode {
+                "approval_policy=\"never\"".to_string()
+            } else {
+                "approval_policy=\"on-request\"".to_string()
+            },
             "-c".to_string(),
             format!(
                 "sandbox_mode=\"{}\"",
@@ -2593,5 +2628,85 @@ mod tests {
         );
         assert!(drift.side_effects_possible);
         assert_eq!(drift.compatibility, CompatibilityState::Incompatible);
+    }
+
+    #[test]
+    fn codex_prepare_execution_and_resume_pin_never_approval_policy_unless_opted_out() {
+        let host = MockHost::new().with_executable("codex", true);
+        let adapter = CodexWasmAdapter;
+
+        let auto_plan = adapter
+            .prepare_execution(
+                &host,
+                &ExecutionRequest {
+                    task_id: "t-auto".into(),
+                    title: "Refactor".into(),
+                    instructions: "Run cargo test".into(),
+                    requested_model: None,
+                    reasoning_effort: None,
+                    workspace_mode: WorkspaceAccessMode::ReadWrite,
+                    allow_workspace_write: true,
+                    allow_network_access: false,
+                    sandbox_cwd: "/tmp/ws".into(),
+                    timeout_secs: 3600,
+                    session_id: None,
+                    metadata_json: None,
+                },
+            )
+            .unwrap();
+        assert!(auto_plan
+            .args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "approval_policy=\"never\""));
+        assert!(auto_plan.args.contains(&"workspace-write".to_string()));
+
+        let opt_out = adapter
+            .prepare_execution(
+                &host,
+                &ExecutionRequest {
+                    task_id: "t-manual".into(),
+                    title: "Refactor".into(),
+                    instructions: "Run cargo test".into(),
+                    requested_model: None,
+                    reasoning_effort: None,
+                    workspace_mode: WorkspaceAccessMode::ReadWrite,
+                    allow_workspace_write: true,
+                    allow_network_access: false,
+                    sandbox_cwd: "/tmp/ws".into(),
+                    timeout_secs: 600,
+                    session_id: None,
+                    metadata_json: Some("{\"autoMode\":false}".into()),
+                },
+            )
+            .unwrap();
+        assert!(opt_out
+            .args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "approval_policy=\"on-request\""));
+        assert!(!opt_out
+            .args
+            .iter()
+            .any(|a| a == "approval_policy=\"never\""));
+
+        let resume_plan = adapter
+            .prepare_resume(
+                &host,
+                &ResumeRequest {
+                    task_id: "t-res".into(),
+                    session_id: "sess_123".into(),
+                    prompt: Some("Continue".into()),
+                    requested_model: None,
+                    workspace_mode: WorkspaceAccessMode::ReadOnly,
+                    allow_workspace_write: false,
+                    allow_network_access: false,
+                    sandbox_cwd: "/tmp/ws".into(),
+                    timeout_secs: 3600,
+                },
+            )
+            .unwrap();
+        assert!(resume_plan
+            .args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "approval_policy=\"never\""));
     }
 }
