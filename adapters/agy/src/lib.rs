@@ -6,10 +6,11 @@
 //!   Linux `.desktop`, Windows Programs) with honest `HandoffOnly` + `ProviderManaged` fallback.
 //! - Discovers account-available models via read-only `agy models` (never fabricates models).
 //! - Constructs exact non-interactive CLI invocations with `--print=<prompt>` attached via `=`
-//!   AFTER all flags (`--output-format json --mode plan|accept-edits [--sandbox] [--model <m>]`)
+//!   AFTER all flags (`--output-format json --no-server --mode plan|accept-edits|auto [--sandbox] [--model <m>]`)
 //!   so subsequent flags are never misparsed as the prompt and prompts starting with `-` are safe.
 //! - Requests `DelegatedToAgentSandbox` so `agy --sandbox` does not collide with nested macOS
-//!   Seatbelt while the Rippflow host still enforces staged workspace SHA-256 integrity.
+//!   Seatbelt while the Rippflow host enforces filesystem write boundaries and staged workspace
+//!   SHA-256 integrity (never passing `--dangerously-skip-permissions`).
 //! - Enforces strict completion evidence: exit code 0 with missing/malformed/incompatible JSON
 //!   yields `ResultDisposition::IndeterminateUnverified` (never false `VerifiedSuccess`).
 
@@ -37,7 +38,7 @@ use std::collections::HashSet;
 pub const ADAPTER_ID: &str = "official.agy";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_UPSTREAM_RANGE: &str = ">=1.0.0, <2.0.0";
-pub const TESTED_UPSTREAM_VERSIONS: &[&str] = &["1.6.0", "1.6.1"];
+pub const TESTED_UPSTREAM_VERSIONS: &[&str] = &["1.6.0", "1.6.1", "1.6.4"];
 
 #[derive(Default)]
 pub struct AntigravityWasmAdapter;
@@ -273,17 +274,31 @@ impl AntigravityWasmAdapter {
     }
 
     fn parse_auto_mode(metadata_json: Option<&str>) -> bool {
-        metadata_json
+        if let Some(flag) = metadata_json
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .and_then(|val| val.get("autoMode").and_then(Value::as_bool))
-            .unwrap_or(true)
+        {
+            return flag;
+        }
+        if let Ok(raw) = std::env::var("RIPPFLOW_WORMHOLE_AUTO_MODE") {
+            let trimmed = raw.trim();
+            if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                return false;
+            }
+            if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                return true;
+            }
+        }
+        true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_non_interactive_plan(
         alias: String,
         prompt: &str,
         requested_model: Option<&str>,
         allow_workspace_write: bool,
+        allow_network_access: bool,
         auto_mode: bool,
         session_id: Option<&str>,
         launch_summary: String,
@@ -302,6 +317,9 @@ impl AntigravityWasmAdapter {
         let mut args = vec![
             "--output-format".to_string(),
             "json".to_string(),
+            // Run an isolated embedded server inside the host's sandboxed subprocess rather than
+            // attaching to an already-running unsandboxed background `agy server` daemon.
+            "--no-server".to_string(),
             "--mode".to_string(),
             if allow_workspace_write {
                 if auto_mode {
@@ -313,9 +331,10 @@ impl AntigravityWasmAdapter {
                 "plan".to_string()
             },
         ];
-        if allow_workspace_write && auto_mode {
-            args.push("--dangerously-skip-permissions".to_string());
-        } else if !allow_workspace_write {
+        // Never pass `--dangerously-skip-permissions`: live verification confirms it bypasses
+        // `agy --sandbox` network and filesystem restrictions, whereas `--mode auto --sandbox`
+        // runs unattended while enforcing `agy`'s internal deny-network and shell sandbox.
+        if !allow_workspace_write || !allow_network_access {
             args.push("--sandbox".to_string());
         }
         if let Some(ref m) = normalized_model {
@@ -753,6 +772,7 @@ impl AgentAdapter for AntigravityWasmAdapter {
             &prompt,
             req.requested_model.as_deref(),
             req.allow_workspace_write,
+            req.allow_network_access,
             auto_mode,
             req.session_id.as_deref(),
             "Launching Antigravity CLI non-interactive execution".to_string(),
@@ -776,12 +796,14 @@ impl AgentAdapter for AntigravityWasmAdapter {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Continue the active conversation and report current status.");
+        let auto_mode = Self::parse_auto_mode(None);
         Self::build_non_interactive_plan(
             alias,
             prompt,
             req.requested_model.as_deref(),
             req.allow_workspace_write,
-            true,
+            req.allow_network_access,
+            auto_mode,
             Some(&req.session_id),
             format!("Resuming Antigravity conversation {}", req.session_id),
         )
@@ -799,12 +821,14 @@ impl AgentAdapter for AntigravityWasmAdapter {
                 "`agy` CLI is required to send a follow-up to an Antigravity conversation.",
             ));
         };
+        let auto_mode = Self::parse_auto_mode(None);
         Self::build_non_interactive_plan(
             alias,
             &req.message,
             req.requested_model.as_deref(),
             req.allow_workspace_write,
-            true,
+            req.allow_network_access,
+            auto_mode,
             Some(&req.session_id),
             format!(
                 "Sending follow-up to Antigravity conversation {}",
@@ -2063,17 +2087,52 @@ mod tests {
     }
 
     #[test]
-    fn agy_prepare_execution_uses_auto_mode_when_write_approved_and_respects_no_auto_opt_out() {
+    fn agy_prepare_execution_uses_auto_mode_with_sandbox_and_respects_no_auto_across_resume_and_followup(
+    ) {
         let host = MockHost::new().with_executable("agy", true);
         let adapter = AntigravityWasmAdapter;
 
-        let auto_plan = adapter
+        // 1. Write-approved + network-denied Auto Mode uses `--mode auto --no-server --sandbox`
+        //    and NEVER passes `--dangerously-skip-permissions`.
+        let auto_no_net = adapter
             .prepare_execution(
                 &host,
                 &ExecutionRequest {
-                    task_id: "t-auto".into(),
+                    task_id: "t-auto-nonet".into(),
                     title: "Build".into(),
                     instructions: "Run tests".into(),
+                    requested_model: None,
+                    reasoning_effort: None,
+                    workspace_mode: WorkspaceAccessMode::ReadWrite,
+                    allow_workspace_write: true,
+                    allow_network_access: false,
+                    sandbox_cwd: "/tmp/ws".into(),
+                    timeout_secs: 3600,
+                    session_id: None,
+                    metadata_json: None,
+                },
+            )
+            .unwrap();
+        assert!(auto_no_net
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--mode" && w[1] == "auto"));
+        assert!(auto_no_net.args.contains(&"--no-server".to_string()));
+        assert!(auto_no_net.args.contains(&"--sandbox".to_string()));
+        assert!(!auto_no_net
+            .args
+            .contains(&"--dangerously-skip-permissions".to_string()));
+
+        // 2. Write-approved + network-allowed Auto Mode omits `--sandbox` (so permitted outbound
+        //    network calls succeed while the host confines filesystem writes) and still NEVER
+        //    passes `--dangerously-skip-permissions`.
+        let auto_with_net = adapter
+            .prepare_execution(
+                &host,
+                &ExecutionRequest {
+                    task_id: "t-auto-net".into(),
+                    title: "Build".into(),
+                    instructions: "Fetch & test".into(),
                     requested_model: None,
                     reasoning_effort: None,
                     workspace_mode: WorkspaceAccessMode::ReadWrite,
@@ -2086,14 +2145,18 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(auto_plan
+        assert!(auto_with_net
             .args
             .windows(2)
             .any(|w| w[0] == "--mode" && w[1] == "auto"));
-        assert!(auto_plan
+        assert!(auto_with_net.args.contains(&"--no-server".to_string()));
+        assert!(!auto_with_net.args.contains(&"--sandbox".to_string()));
+        assert!(!auto_with_net
             .args
             .contains(&"--dangerously-skip-permissions".to_string()));
 
+        // 3. `--no-auto` (`autoMode: false`) uses `--mode accept-edits` and `--sandbox` when
+        //    network is denied.
         let opt_out_plan = adapter
             .prepare_execution(
                 &host,
@@ -2105,7 +2168,7 @@ mod tests {
                     reasoning_effort: None,
                     workspace_mode: WorkspaceAccessMode::ReadWrite,
                     allow_workspace_write: true,
-                    allow_network_access: true,
+                    allow_network_access: false,
                     sandbox_cwd: "/tmp/ws".into(),
                     timeout_secs: 600,
                     session_id: None,
@@ -2117,10 +2180,12 @@ mod tests {
             .args
             .windows(2)
             .any(|w| w[0] == "--mode" && w[1] == "accept-edits"));
+        assert!(opt_out_plan.args.contains(&"--sandbox".to_string()));
         assert!(!opt_out_plan
             .args
             .contains(&"--dangerously-skip-permissions".to_string()));
 
+        // 4. Read-only (`allow_workspace_write: false`) uses `--mode plan --sandbox`.
         let ro_plan = adapter
             .prepare_execution(
                 &host,
@@ -2132,7 +2197,7 @@ mod tests {
                     reasoning_effort: None,
                     workspace_mode: WorkspaceAccessMode::ReadOnly,
                     allow_workspace_write: false,
-                    allow_network_access: false,
+                    allow_network_access: true,
                     sandbox_cwd: "/tmp/ws".into(),
                     timeout_secs: 3600,
                     session_id: None,

@@ -497,6 +497,20 @@ impl ConformanceAdapter {
     where
         F: FnOnce(&AgentAdapter, &mut Store<ConformanceStoreState>) -> Result<T>,
     {
+        self.invoke_with_env(scripted, &[], f)
+    }
+
+    /// Executes one isolated guest invocation with explicit host-controlled WASI environment
+    /// variables (e.g. `RIPPFLOW_WORMHOLE_AUTO_MODE=0` for `--no-auto` resume/follow-up checks).
+    pub fn invoke_with_env<T, F>(
+        &self,
+        scripted: ScriptedConformanceHost,
+        guest_env: &[(&str, &str)],
+        f: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(&AgentAdapter, &mut Store<ConformanceStoreState>) -> Result<T>,
+    {
         let mem_mib = self
             .manifest
             .capabilities
@@ -510,10 +524,14 @@ impl ConformanceAdapter {
             .unwrap_or(100_000_000)
             .clamp(1_000_000, 500_000_000);
 
-        let wasi = WasiCtxBuilder::new()
+        let mut wasi_builder = WasiCtxBuilder::new();
+        wasi_builder
             .allow_ip_name_lookup(false)
-            .socket_addr_check(|_, _| Box::pin(async { false }))
-            .build();
+            .socket_addr_check(|_, _| Box::pin(async { false }));
+        for (k, v) in guest_env {
+            wasi_builder.env(k, v);
+        }
+        let wasi = wasi_builder.build();
         let limits = StoreLimitsBuilder::new()
             .memory_size(mem_mib * 1024 * 1024)
             .table_elements(10_000)
